@@ -1,0 +1,331 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+pub const ADVANCED_FREQUENCIES: [f64; 10] = [
+    32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+];
+
+pub const BASIC_BASS_FREQ: f64 = 80.0;
+pub const BASIC_MID_FREQ: f64 = 1000.0;
+pub const BASIC_TREBLE_FREQ: f64 = 10000.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EqMode {
+    Basic,
+    Advanced,
+    Expert,
+}
+
+impl Default for EqMode {
+    fn default() -> Self {
+        Self::Advanced
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BandwidthUnit {
+    Octaves,
+    Q,
+}
+
+impl Default for BandwidthUnit {
+    fn default() -> Self {
+        Self::Octaves
+    }
+}
+
+/// Filter types matching AVAudioUnitEQFilterType (0..=10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FilterType {
+    Peaking = 0,
+    LowPass = 1,
+    HighPass = 2,
+    ResonantLowPass = 3,
+    ResonantHighPass = 4,
+    BandPass = 5,
+    Notch = 6,
+    LowShelf = 7,
+    HighShelf = 8,
+    ResonantLowShelf = 9,
+    ResonantHighShelf = 10,
+}
+
+impl FilterType {
+    pub fn uses_gain(self) -> bool {
+        matches!(
+            self,
+            Self::Peaking
+                | Self::LowShelf
+                | Self::HighShelf
+                | Self::ResonantLowShelf
+                | Self::ResonantHighShelf
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn uses_bandwidth(self) -> bool {
+        !matches!(self, Self::LowPass | Self::HighPass | Self::LowShelf | Self::HighShelf)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BasicGains {
+    pub bass: f64,
+    pub mid: f64,
+    pub treble: f64,
+}
+
+impl Default for BasicGains {
+    fn default() -> Self {
+        Self {
+            bass: 0.0,
+            mid: 0.0,
+            treble: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdvancedGains {
+    pub global: f64,
+    pub bands: [f64; 10],
+}
+
+impl Default for AdvancedGains {
+    fn default() -> Self {
+        Self {
+            global: 0.0,
+            bands: [0.0; 10],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParametricBand {
+    pub id: String,
+    pub frequency: f64,
+    pub gain: f64,
+    pub bandwidth_oct: f64,
+    pub filter_type: FilterType,
+    pub bypass: bool,
+}
+
+impl ParametricBand {
+    pub fn q_from_bw(bw_oct: f64) -> f64 {
+        let bw = bw_oct.clamp(0.05, 5.0);
+        let half = (std::f64::consts::LN_2 / 2.0) * bw;
+        let q = 1.0 / (2.0 * half.sinh());
+        q.clamp(0.05, 24.0)
+    }
+
+    #[allow(dead_code)]
+    pub fn bw_from_q(q: f64) -> f64 {
+        let q_clamped = q.clamp(0.05, 24.0);
+        let bw = (2.0 / std::f64::consts::LN_2) * (1.0 / (2.0 * q_clamped)).asinh();
+        bw.clamp(0.05, 5.0)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Preset {
+    pub id: String,
+    pub name: String,
+    pub mode: EqMode,
+    pub is_factory: bool,
+    pub basic: BasicGains,
+    pub advanced: AdvancedGains,
+    pub expert_global: f64,
+    pub expert_bands: Vec<ParametricBand>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DeviceTransport {
+    BuiltIn,
+    Bluetooth,
+    DisplayPort,
+    Hdmi,
+    Usb,
+    AirPlay,
+    Other,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceInfo {
+    pub id: u32,
+    pub uid: String,
+    pub name: String,
+    pub transport: DeviceTransport,
+    pub sample_rate: f64,
+    pub output_channels: u32,
+    pub is_alive: bool,
+    pub is_default: bool,
+    pub hardware_volume: Option<f32>,
+    pub is_muted: bool,
+    /// Headphones or earphones (stream terminal type, data source, or Bluetooth); everything else counts as speakers.
+    #[serde(default)]
+    pub is_headphones: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevicePolicy {
+    pub uid: String,
+    pub name: String,
+    pub auto_select: bool,
+    pub linked_preset_id: Option<String>,
+    pub digital_gain: f32,
+}
+
+impl Default for DevicePolicy {
+    fn default() -> Self {
+        Self {
+            uid: String::new(),
+            name: String::new(),
+            auto_select: true,
+            linked_preset_id: None,
+            digital_gain: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ConnectionStatus {
+    Connected {
+        #[serde(rename = "deviceUid")]
+        device_uid: String,
+        #[serde(rename = "deviceName")]
+        device_name: String,
+        #[serde(rename = "sampleRate")]
+        sample_rate: f64,
+        #[serde(rename = "callbackHz")]
+        callback_hz: f64,
+    },
+    Reconnecting {
+        #[serde(rename = "targetName")]
+        target_name: String,
+        attempt: u32,
+        reason: String,
+    },
+    Bypassed,
+    PermissionRequired {
+        detail: String,
+    },
+    NoOutputDevice,
+    Error {
+        detail: String,
+    },
+}
+
+impl Default for ConnectionStatus {
+    fn default() -> Self {
+        Self::Reconnecting {
+            target_name: "Starting up".to_string(),
+            attempt: 0,
+            reason: "Looking for audio devices".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectedPresets {
+    pub basic: Option<String>,
+    pub advanced: Option<String>,
+    pub expert: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppState {
+    pub enabled: bool,
+    pub peak_limiter: bool,
+    pub auto_gain_compensate: bool,
+    pub master_preamp_db: f64,
+    pub balance: f64,
+    pub spectrum_enabled: bool,
+    pub spectrum_diff: bool,
+    pub bandwidth_unit: BandwidthUnit,
+    pub theme: String,
+    pub active_mode: EqMode,
+    pub selected_preset_ids: SelectedPresets,
+    pub working_basic: BasicGains,
+    pub working_advanced: AdvancedGains,
+    pub working_expert_global: f64,
+    pub working_expert_bands: Vec<ParametricBand>,
+    pub presets: Vec<Preset>,
+    pub device_policies: HashMap<String, DevicePolicy>,
+    /// Drop-down window under the menu bar icon instead of the normal window.
+    pub popover_mode: bool,
+    /// Keep the normal window above other windows.
+    pub always_on_top: bool,
+    /// Spatial Audio: one switch, one space (a tolerant string like `theme`), one Amount 0..=100. Global, not per preset.
+    pub spatial_enabled: bool,
+    pub spatial_space: String,
+    pub spatial_amount: f64,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            peak_limiter: true,
+            auto_gain_compensate: true,
+            master_preamp_db: 0.0,
+            balance: 0.0,
+            spectrum_enabled: true,
+            spectrum_diff: true,
+            bandwidth_unit: BandwidthUnit::Octaves,
+            theme: "light".to_string(),
+            active_mode: EqMode::Advanced,
+            selected_preset_ids: SelectedPresets::default(),
+            working_basic: BasicGains::default(),
+            working_advanced: AdvancedGains::default(),
+            working_expert_global: 0.0,
+            working_expert_bands: default_expert_bands(),
+            presets: Vec::new(),
+            device_policies: HashMap::new(),
+            popover_mode: false,
+            always_on_top: false,
+            spatial_enabled: false,
+            spatial_space: "studio".to_string(),
+            spatial_amount: 50.0,
+        }
+    }
+}
+
+pub fn default_expert_bands() -> Vec<ParametricBand> {
+    ADVANCED_FREQUENCIES
+        .iter()
+        .enumerate()
+        .map(|(i, &freq)| ParametricBand {
+            id: format!("band-{}", i + 1),
+            frequency: freq,
+            gain: 0.0,
+            bandwidth_oct: 1.0,
+            filter_type: FilterType::Peaking,
+            bypass: false,
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetrySnapshot {
+    pub pre_bins: Vec<f32>,
+    pub post_bins: Vec<f32>,
+    pub input_peak_db: f32,
+    pub output_peak_db: f32,
+    pub limiter_reduction_db: f32,
+    pub callback_hz: f64,
+    pub sample_rate: f64,
+}

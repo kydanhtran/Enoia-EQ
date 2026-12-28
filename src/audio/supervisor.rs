@@ -1,0 +1,1318 @@
+use crate::audio::{
+    any_other_process_active, get_default_output_uid, list_output_devices, set_default_output_uid,
+    start_tap_session, stop_tap_session, HAL_DEFAULT_OUTPUT_CHANGED, HAL_DEVICES_CHANGED,
+    HAL_DEVICE_DIED, HAL_DID_WAKE, HAL_OVERLOAD, HAL_SAMPLE_RATE_CHANGED, HAL_STREAMS_CHANGED,
+    HAL_WILL_SLEEP,
+};
+use crate::dsp::DspEngine;
+use crate::models::{AppState, ConnectionStatus, DeviceInfo, DevicePolicy, DeviceTransport};
+use crate::storage::{apply_preset_to_working, save_state};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use parking_lot::RwLock;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub enum SupervisorMsg {
+    HalEvent { kind: u32, device_id: u32 },
+    UserSelectDevice { uid: String },
+    ReconnectNow,
+    StateUpdated,
+    Shutdown,
+}
+
+pub trait AudioBackend: Send + Sync + 'static {
+    fn list_devices(&self) -> Vec<DeviceInfo>;
+    fn get_default_uid(&self) -> String;
+    fn set_default_uid(&self, uid: &str) -> Result<(), i32>;
+    fn start_session(&self, uid: &str, dsp: &Arc<DspEngine>) -> Result<(f64, u32), i32>;
+    fn stop_session(&self);
+    fn any_other_process_active(&self) -> bool;
+}
+
+pub struct CoreAudioBackend;
+
+impl AudioBackend for CoreAudioBackend {
+    fn list_devices(&self) -> Vec<DeviceInfo> {
+        list_output_devices()
+    }
+    fn get_default_uid(&self) -> String {
+        get_default_output_uid()
+    }
+    fn set_default_uid(&self, uid: &str) -> Result<(), i32> {
+        set_default_output_uid(uid)
+    }
+    fn start_session(&self, uid: &str, dsp: &Arc<DspEngine>) -> Result<(f64, u32), i32> {
+        start_tap_session(uid, dsp)
+    }
+    fn stop_session(&self) {
+        stop_tap_session();
+    }
+    fn any_other_process_active(&self) -> bool {
+        any_other_process_active()
+    }
+}
+
+pub trait UiNotifier: Send + Sync + 'static {
+    fn on_status_and_devices(&self, status: &ConnectionStatus, devices: &[DeviceInfo], state_changed: bool);
+}
+
+#[derive(Debug)]
+struct ActiveSession {
+    device_uid: String,
+    device_name: String,
+    device_id: u32,
+    sample_rate: f64,
+    /// Headphones or earphones: the room engine then models the two ears.
+    headphones: bool,
+    started_at: Instant,
+    start_cb_count: u64,
+    watchdog_checked: bool,
+    last_cb_count: u64,
+    last_cb_check: Instant,
+    silent_checks: u32,
+}
+
+pub struct ConnectionSupervisor;
+
+impl ConnectionSupervisor {
+    pub fn spawn(
+        state: Arc<RwLock<AppState>>,
+        dsp: Arc<DspEngine>,
+        rx: Receiver<SupervisorMsg>,
+        tx_self: Sender<SupervisorMsg>,
+        backend: Arc<dyn AudioBackend>,
+        notifier: Arc<dyn UiNotifier>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::Builder::new()
+            .name("enoia-conn-supervisor".to_string())
+            .spawn(move || {
+                run_supervisor_loop(state, dsp, rx, tx_self, backend, notifier);
+            })
+            .expect("spawn connection supervisor")
+    }
+}
+
+/// Delay between connect attempts once the fast backoff is used up. The status stays `Error`, but a
+/// device that is slow to come back (Bluetooth after wake, say) still gets connected without a new event.
+#[cfg(not(test))]
+const ERROR_RETRY_DELAY: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const ERROR_RETRY_DELAY: Duration = Duration::from_secs(2);
+
+#[cfg(test)]
+thread_local! {
+    static LOOP_ITERATIONS: std::cell::Cell<usize> = std::cell::Cell::new(0);
+}
+
+/// What the supervisor last saw of the hardware. HAL device notifications also fire for our own
+/// private aggregate device, so only a change in this snapshot counts as a real hardware change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeviceWorld {
+    devices: Vec<(String, u32)>,
+    default_uid: String,
+}
+
+impl DeviceWorld {
+    fn capture(devices: &[DeviceInfo], default_uid: String) -> Self {
+        let mut devices: Vec<(String, u32)> = devices
+            .iter()
+            .filter(|d| d.is_alive)
+            .map(|d| (d.uid.clone(), d.id))
+            .collect();
+        devices.sort();
+        Self { devices, default_uid }
+    }
+}
+
+fn pick_preferred_device<'a>(
+    devices: &'a [DeviceInfo],
+    policies: &std::collections::HashMap<String, DevicePolicy>,
+) -> Option<&'a DeviceInfo> {
+    let alive: Vec<&DeviceInfo> = devices.iter().filter(|d| d.is_alive).collect();
+    if alive.is_empty() {
+        return None;
+    }
+
+    let is_auto = |d: &DeviceInfo| -> bool {
+        policies
+            .get(&d.uid)
+            .map(|p| p.auto_select)
+            .unwrap_or_else(|| !matches!(d.transport, DeviceTransport::DisplayPort | DeviceTransport::Hdmi))
+    };
+
+    // Priority: Bluetooth(auto) -> Usb(auto) -> BuiltIn(auto) -> any(auto) -> BuiltIn -> first alive
+    for t in [
+        DeviceTransport::Bluetooth,
+        DeviceTransport::Usb,
+        DeviceTransport::BuiltIn,
+    ] {
+        if let Some(d) = alive.iter().copied().find(|d| d.transport == t && is_auto(d)) {
+            return Some(d);
+        }
+    }
+    if let Some(d) = alive.iter().copied().find(|d| is_auto(d)) {
+        return Some(d);
+    }
+    if let Some(d) = alive
+        .iter()
+        .copied()
+        .find(|d| d.transport == DeviceTransport::BuiltIn)
+    {
+        return Some(d);
+    }
+    alive.into_iter().next()
+}
+
+fn ensure_device_policies(state: &mut AppState, devices: &[DeviceInfo]) -> bool {
+    let mut changed = false;
+    for d in devices {
+        if !state.device_policies.contains_key(&d.uid) {
+            let default_auto = !matches!(d.transport, DeviceTransport::DisplayPort | DeviceTransport::Hdmi);
+            state.device_policies.insert(
+                d.uid.clone(),
+                DevicePolicy {
+                    uid: d.uid.clone(),
+                    name: d.name.clone(),
+                    auto_select: default_auto,
+                    linked_preset_id: None,
+                    digital_gain: 1.0,
+                },
+            );
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn run_supervisor_loop(
+    state: Arc<RwLock<AppState>>,
+    dsp: Arc<DspEngine>,
+    rx: Receiver<SupervisorMsg>,
+    tx_self: Sender<SupervisorMsg>,
+    backend: Arc<dyn AudioBackend>,
+    notifier: Arc<dyn UiNotifier>,
+) {
+    run_supervisor_loop_with_interval(
+        state,
+        dsp,
+        rx,
+        tx_self,
+        backend,
+        notifier,
+        Duration::from_secs(2),
+    );
+}
+
+fn run_supervisor_loop_with_interval(
+    state: Arc<RwLock<AppState>>,
+    dsp: Arc<DspEngine>,
+    rx: Receiver<SupervisorMsg>,
+    _tx_self: Sender<SupervisorMsg>,
+    backend: Arc<dyn AudioBackend>,
+    notifier: Arc<dyn UiNotifier>,
+    health_interval: Duration,
+) {
+    let backoff_ms = [150u64, 300, 600, 1200, 2000, 2000];
+    let mut active: Option<ActiveSession> = None;
+    let mut pending_connect_at: Option<Instant> = Some(Instant::now());
+    let mut user_selected_uid: Option<String> = None;
+    let mut sleeping = false;
+    let mut bt_hfp_waited = false;
+    let mut retry_attempt: u32 = 0;
+    let mut last_health_check = Instant::now();
+    let mut last_status = ConnectionStatus::default();
+    let mut cached_devices: Vec<DeviceInfo> = backend.list_devices();
+    let mut seen = DeviceWorld::capture(&cached_devices, backend.get_default_uid());
+    let mut suppress_hal_until = Instant::now();
+
+    loop {
+        #[cfg(test)]
+        LOOP_ITERATIONS.with(|c| c.set(c.get() + 1));
+        let now = Instant::now();
+        let next_health = last_health_check + health_interval;
+        let next_watchdog = active
+            .as_ref()
+            .filter(|s| !s.watchdog_checked)
+            .map(|s| s.started_at + Duration::from_millis(400));
+
+        let mut next_wake = next_health;
+        // While asleep a pending connect cannot run; counting it would make the wait zero and spin
+        if let Some(pc) = pending_connect_at.filter(|_| !sleeping) {
+            if pc < next_wake {
+                next_wake = pc;
+            }
+        }
+        if let Some(wd) = next_watchdog {
+            if wd < next_wake {
+                next_wake = wd;
+            }
+        }
+
+        let timeout = next_wake.saturating_duration_since(now);
+        match rx.recv_timeout(timeout) {
+            Ok(msg) => match msg {
+                SupervisorMsg::Shutdown => {
+                    backend.stop_session();
+                    break;
+                }
+                SupervisorMsg::HalEvent { kind, device_id } => {
+                    if kind == HAL_WILL_SLEEP {
+                        sleeping = true;
+                        pending_connect_at = None;
+                        if active.is_some() {
+                            backend.stop_session();
+                            active = None;
+                        }
+                        last_status = ConnectionStatus::Reconnecting {
+                            target_name: "Sleeping".to_string(),
+                            attempt: 0,
+                            reason: "The Mac is going to sleep".to_string(),
+                        };
+                        let devs = backend.list_devices();
+                        cached_devices = devs.clone();
+                        notifier.on_status_and_devices(&last_status, &devs, false);
+                        continue;
+                    }
+                    if kind == HAL_DID_WAKE {
+                        sleeping = false;
+                        bt_hfp_waited = false;
+                        retry_attempt = 0;
+                        pending_connect_at = Some(Instant::now() + Duration::from_millis(650));
+                        continue;
+                    }
+                    if sleeping {
+                        continue;
+                    }
+                    if Instant::now() < suppress_hal_until
+                        && matches!(kind, HAL_DEFAULT_OUTPUT_CHANGED | HAL_DEVICES_CHANGED)
+                    {
+                        continue;
+                    }
+
+                    // Ignore overload spam unless persistent; reconnect on structural changes
+                    if kind == HAL_OVERLOAD {
+                        continue;
+                    }
+                    if matches!(kind, HAL_SAMPLE_RATE_CHANGED | HAL_STREAMS_CHANGED | HAL_DEVICE_DIED) {
+                        if let Some(ref act) = active {
+                            if device_id != 0 && device_id != act.device_id && kind == HAL_DEVICE_DIED {
+                                continue;
+                            }
+                        }
+                    }
+
+                    // Device-list and default-output events also fire for our own aggregate device.
+                    // Re-query here (supervisor thread, not the HAL listener); no change means no reconnect.
+                    let mut hardware_changed = true;
+                    if matches!(kind, HAL_DEVICES_CHANGED | HAL_DEFAULT_OUTPUT_CHANGED) {
+                        let devs = backend.list_devices();
+                        let world = DeviceWorld::capture(&devs, backend.get_default_uid());
+                        if world == seen {
+                            hardware_changed = false;
+                        } else {
+                            seen = world;
+                            cached_devices = devs;
+                        }
+                    }
+
+                    if hardware_changed {
+                        // Immediately release Tap during transition so CATapMutedWhenTapped restores dry audio
+                        if active.is_some() {
+                            backend.stop_session();
+                            active = None;
+                        }
+                        bt_hfp_waited = false;
+                        retry_attempt = 0;
+                        pending_connect_at = Some(Instant::now() + Duration::from_millis(200));
+                    }
+                }
+                SupervisorMsg::UserSelectDevice { uid } => {
+                    user_selected_uid = Some(uid.clone());
+                    if active.is_some() {
+                        backend.stop_session();
+                        active = None;
+                    }
+                    suppress_hal_until = Instant::now() + Duration::from_millis(350);
+                    let _ = backend.set_default_uid(&uid);
+                    bt_hfp_waited = false;
+                    retry_attempt = 0;
+                    pending_connect_at = Some(Instant::now() + Duration::from_millis(120));
+                }
+                SupervisorMsg::ReconnectNow => {
+                    if active.is_some() {
+                        backend.stop_session();
+                        active = None;
+                    }
+                    bt_hfp_waited = false;
+                    retry_attempt = 0;
+                    pending_connect_at = Some(Instant::now() + Duration::from_millis(50));
+                }
+                SupervisorMsg::StateUpdated => {
+                    let st = state.read();
+                    let sr = active.as_ref().map(|a| a.sample_rate).unwrap_or(48000.0);
+                    let headphones = active.as_ref().map(|a| a.headphones).unwrap_or(false);
+                    let dgain = active
+                        .as_ref()
+                        .and_then(|a| st.device_policies.get(&a.device_uid))
+                        .map(|p| p.digital_gain)
+                        .unwrap_or(1.0);
+                    if !st.enabled {
+                        // Release the lock first: the notifier reads `state` too
+                        drop(st);
+                        // A slow Error retry may be pending; switching back on must connect at once
+                        pending_connect_at = None;
+                        if active.is_some() {
+                            backend.stop_session();
+                            active = None;
+                        }
+                        last_status = ConnectionStatus::Bypassed;
+                        let devs = backend.list_devices();
+                        cached_devices = devs.clone();
+                        notifier.on_status_and_devices(&last_status, &devs, false);
+                    } else if active.is_none() && pending_connect_at.is_none() && !sleeping {
+                        pending_connect_at = Some(Instant::now());
+                    } else {
+                        dsp.compile_and_publish(&st, sr, dgain, headphones, false);
+                    }
+                }
+            },
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                backend.stop_session();
+                break;
+            }
+        }
+
+        let now = Instant::now();
+
+        // 1. Check pending connect debounce deadline
+        if let Some(deadline) = pending_connect_at {
+            if now >= deadline && !sleeping {
+                pending_connect_at = None;
+                let enabled = state.read().enabled;
+                if !enabled {
+                    if active.is_some() {
+                        backend.stop_session();
+                        active = None;
+                    }
+                    last_status = ConnectionStatus::Bypassed;
+                    let devs = backend.list_devices();
+                    cached_devices = devs.clone();
+                    notifier.on_status_and_devices(&last_status, &devs, false);
+                    continue;
+                }
+
+                let mut devices = backend.list_devices();
+                cached_devices = devices.clone();
+                let policy_changed;
+                {
+                    let mut st = state.write();
+                    policy_changed = ensure_device_policies(&mut st, &devices);
+                    if policy_changed {
+                        let _ = save_state(&st);
+                    }
+                }
+
+                let raw_default_uid = backend.get_default_uid();
+                seen = DeviceWorld::capture(&devices, raw_default_uid.clone());
+
+                let alive_devices: Vec<DeviceInfo> =
+                    devices.iter().filter(|d| d.is_alive).cloned().collect();
+                if alive_devices.is_empty() {
+                    last_status = ConnectionStatus::NoOutputDevice;
+                    notifier.on_status_and_devices(&last_status, &devices, policy_changed);
+                    continue;
+                }
+
+                // Resolve target device
+                let mut target = alive_devices
+                    .iter()
+                    .find(|d| d.uid == raw_default_uid)
+                    .cloned();
+
+                // Guard: if default is empty/excluded (a virtual device that is left out of the list) or auto_select==false without explicit user selection
+                let explicit = user_selected_uid.take();
+                let should_override = match (&target, &explicit) {
+                    (None, _) => true,
+                    (Some(dev), Some(ex_uid)) if &dev.uid == ex_uid => false,
+                    (Some(dev), _) => {
+                        let st = state.read();
+                        let auto = st
+                            .device_policies
+                            .get(&dev.uid)
+                            .map(|p| p.auto_select)
+                            .unwrap_or(true);
+                        !auto
+                    }
+                };
+
+                if should_override {
+                    let st = state.read();
+                    if let Some(pref) = pick_preferred_device(&alive_devices, &st.device_policies) {
+                        if target.as_ref().map(|t| t.uid.as_str()) != Some(pref.uid.as_str()) {
+                            suppress_hal_until = Instant::now() + Duration::from_millis(450);
+                            let _ = backend.set_default_uid(&pref.uid);
+                            target = Some(pref.clone());
+                            devices = backend.list_devices();
+                            cached_devices = devices.clone();
+                            // The set may have failed; record the default as it really is.
+                            seen = DeviceWorld::capture(&devices, backend.get_default_uid());
+                        }
+                    }
+                }
+
+                let Some(mut target_dev) = target else {
+                    last_status = ConnectionStatus::NoOutputDevice;
+                    notifier.on_status_and_devices(&last_status, &devices, policy_changed);
+                    continue;
+                };
+
+                // Bluetooth HFP -> A2DP stabilization: wait once if Bluetooth is still at <= 24 kHz
+                if target_dev.transport == DeviceTransport::Bluetooth && target_dev.sample_rate <= 24000.0 {
+                    if !bt_hfp_waited && retry_attempt == 0 {
+                        bt_hfp_waited = true;
+                        last_status = ConnectionStatus::Reconnecting {
+                            target_name: target_dev.name.clone(),
+                            attempt: 1,
+                            reason: "Waiting for the Bluetooth connection to settle".to_string(),
+                        };
+                        notifier.on_status_and_devices(&last_status, &devices, policy_changed);
+                        pending_connect_at = Some(Instant::now() + Duration::from_millis(250));
+                        continue;
+                    }
+                }
+
+                // Per-device linked preset auto-switch
+                let mut preset_switched = false;
+                {
+                    let mut st = state.write();
+                    if let Some(linked_pid) = st
+                        .device_policies
+                        .get(&target_dev.uid)
+                        .and_then(|p| p.linked_preset_id.clone())
+                    {
+                        if apply_preset_to_working(&mut st, &linked_pid) {
+                            preset_switched = true;
+                            let _ = save_state(&st);
+                        }
+                    }
+                    let dgain = st
+                        .device_policies
+                        .get(&target_dev.uid)
+                        .map(|p| p.digital_gain)
+                        .unwrap_or(1.0);
+                    dsp.compile_and_publish(&st, target_dev.sample_rate, dgain, target_dev.is_headphones, true);
+                }
+
+                dsp.reset_raw_input_peak();
+                dsp.reset_bridge(target_dev.sample_rate);
+                let start_cb = dsp.io_callback_count();
+                match backend.start_session(&target_dev.uid, &dsp) {
+                    Ok((actual_sr, dev_id)) => {
+                        target_dev.sample_rate = actual_sr;
+                        {
+                            let st = state.read();
+                            let dgain = st
+                                .device_policies
+                                .get(&target_dev.uid)
+                                .map(|p| p.digital_gain)
+                                .unwrap_or(1.0);
+                            dsp.compile_and_publish(&st, actual_sr, dgain, target_dev.is_headphones, false);
+                        }
+                        active = Some(ActiveSession {
+                            device_uid: target_dev.uid.clone(),
+                            device_name: target_dev.name.clone(),
+                            device_id: dev_id,
+                            sample_rate: actual_sr,
+                            headphones: target_dev.is_headphones,
+                            started_at: Instant::now(),
+                            start_cb_count: start_cb,
+                            watchdog_checked: false,
+                            last_cb_count: start_cb,
+                            last_cb_check: Instant::now(),
+                            silent_checks: 0,
+                        });
+                        last_status = ConnectionStatus::Connected {
+                            device_uid: target_dev.uid,
+                            device_name: target_dev.name,
+                            sample_rate: actual_sr,
+                            callback_hz: 0.0,
+                        };
+                        notifier.on_status_and_devices(
+                            &last_status,
+                            &devices,
+                            policy_changed || preset_switched,
+                        );
+                    }
+                    Err(code) => {
+                        retry_attempt += 1;
+                        if retry_attempt <= backoff_ms.len() as u32 {
+                            let delay = backoff_ms[(retry_attempt as usize - 1).min(backoff_ms.len() - 1)];
+                            last_status = ConnectionStatus::Reconnecting {
+                                target_name: target_dev.name,
+                                attempt: retry_attempt,
+                                reason: format!("CoreAudio error {code}, trying again"),
+                            };
+                            pending_connect_at = Some(Instant::now() + Duration::from_millis(delay));
+                        } else {
+                            last_status = ConnectionStatus::Error {
+                                detail: format!(
+                                    "Couldn't connect to {} (CoreAudio error {code}). Choose Reconnect to try again.",
+                                    target_dev.name
+                                ),
+                            };
+                            pending_connect_at = Some(Instant::now() + ERROR_RETRY_DELAY);
+                        }
+                        notifier.on_status_and_devices(
+                            &last_status,
+                            &devices,
+                            policy_changed || preset_switched,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Check 400ms Hung-IO Watchdog
+        if let Some(ref mut act) = active {
+            if !act.watchdog_checked && now >= act.started_at + Duration::from_millis(400) {
+                act.watchdog_checked = true;
+                // Once per connect: the device type decides how Spatial Audio is built; the tap rate is not known earlier.
+                eprintln!(
+                    "Output connected: {} as {}, device {:.0} Hz, tap {:.0} Hz",
+                    act.device_name,
+                    if act.headphones { "headphones" } else { "speakers" },
+                    act.sample_rate,
+                    dsp.tap_sample_rate()
+                );
+                let cb_now = dsp.io_callback_count();
+                let delta = cb_now.saturating_sub(act.start_cb_count);
+                if delta < 2 {
+                    let target_name = act.device_name.clone();
+                    backend.stop_session();
+                    active = None;
+                    retry_attempt += 1;
+                    if retry_attempt <= backoff_ms.len() as u32 {
+                        let delay = backoff_ms[(retry_attempt as usize - 1).min(backoff_ms.len() - 1)];
+                        last_status = ConnectionStatus::Reconnecting {
+                            target_name,
+                            attempt: retry_attempt,
+                            reason: "The audio stream stalled, restarting".to_string(),
+                        };
+                        pending_connect_at = Some(Instant::now() + Duration::from_millis(delay));
+                    } else {
+                        last_status = ConnectionStatus::Error {
+                            detail: format!("{target_name} stopped responding. Choose Reconnect to try again."),
+                        };
+                        pending_connect_at = Some(Instant::now() + ERROR_RETRY_DELAY);
+                    }
+                    let devs = backend.list_devices();
+                    cached_devices = devs.clone();
+                    notifier.on_status_and_devices(&last_status, &devs, false);
+                } else {
+                    retry_attempt = 0;
+                    let elapsed = now.saturating_duration_since(act.started_at).as_secs_f64().max(0.1);
+                    let hz = delta as f64 / elapsed;
+                    act.last_cb_count = cb_now;
+                    act.last_cb_check = now;
+                    last_health_check = now;
+                    last_status = ConnectionStatus::Connected {
+                        device_uid: act.device_uid.clone(),
+                        device_name: act.device_name.clone(),
+                        sample_rate: act.sample_rate,
+                        callback_hz: hz,
+                    };
+                    notifier.on_status_and_devices(&last_status, &cached_devices, false);
+                }
+            }
+        }
+
+        // 3. Periodic health & non-destructive TCC silence check (ZERO HAL polling!)
+        if now >= last_health_check + health_interval {
+            last_health_check = now;
+            if let Some(ref mut act) = active {
+                let cb_now = dsp.io_callback_count();
+                let delta = cb_now.saturating_sub(act.last_cb_count);
+                let dt = now.saturating_duration_since(act.last_cb_check).as_secs_f64().max(0.05);
+                let hz = delta as f64 / dt;
+                act.last_cb_count = cb_now;
+                act.last_cb_check = now;
+
+                if act.watchdog_checked && delta == 0 {
+                    let target_name = act.device_name.clone();
+                    backend.stop_session();
+                    active = None;
+                    retry_attempt = 1;
+                    last_status = ConnectionStatus::Reconnecting {
+                        target_name,
+                        attempt: 1,
+                        reason: "The audio stream stopped, reconnecting".to_string(),
+                    };
+                    pending_connect_at = Some(Instant::now() + Duration::from_millis(200));
+                    notifier.on_status_and_devices(&last_status, &cached_devices, false);
+                    continue;
+                }
+
+                // Non-destructive TCC Audio Capture check:
+                // Only emit status update if ConnectionStatus kind actually transitioned.
+                let peak = dsp.raw_input_peak();
+                dsp.reset_raw_input_peak();
+                if dsp.ever_received_audio() {
+                    act.silent_checks = 0;
+                } else if backend.any_other_process_active() && peak < 1e-7 {
+                    act.silent_checks = act.silent_checks.saturating_add(1);
+                } else {
+                    act.silent_checks = 0;
+                }
+
+                let next_status = if !dsp.ever_received_audio() && act.silent_checks >= 4 {
+                    ConnectionStatus::PermissionRequired {
+                        detail: "Enoia EQ doesn't have System Audio Recording permission yet. Click to open Privacy & Security settings.".to_string(),
+                    }
+                } else {
+                    ConnectionStatus::Connected {
+                        device_uid: act.device_uid.clone(),
+                        device_name: act.device_name.clone(),
+                        sample_rate: act.sample_rate,
+                        callback_hz: hz,
+                    }
+                };
+
+                let transitioned = std::mem::discriminant(&last_status) != std::mem::discriminant(&next_status);
+                last_status = next_status;
+                if transitioned {
+                    notifier.on_status_and_devices(&last_status, &cached_devices, false);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossbeam_channel::unbounded;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct StatusLog {
+        statuses: parking_lot::Mutex<Vec<ConnectionStatus>>,
+    }
+    impl UiNotifier for StatusLog {
+        fn on_status_and_devices(&self, s: &ConnectionStatus, _d: &[DeviceInfo], _sc: bool) {
+            self.statuses.lock().push(s.clone());
+        }
+    }
+
+    fn mock_device(id: u32, uid: &str, transport: DeviceTransport) -> DeviceInfo {
+        DeviceInfo {
+            id,
+            uid: uid.to_string(),
+            name: uid.to_string(),
+            transport,
+            sample_rate: 48000.0,
+            output_channels: 2,
+            is_alive: true,
+            is_default: false,
+            hardware_volume: Some(0.5),
+            is_muted: false,
+            is_headphones: false,
+        }
+    }
+
+    /// Like macOS, reports a device-list change to the supervisor on every start and every real stop.
+    struct EchoBackend {
+        tx: Sender<SupervisorMsg>,
+        echo: bool,
+        fail_start: bool,
+        fail_first: AtomicUsize,
+        fail_set_default: AtomicBool,
+        devices: parking_lot::Mutex<Vec<DeviceInfo>>,
+        default_uid: parking_lot::Mutex<String>,
+        session_up: AtomicBool,
+        starts: AtomicUsize,
+        stops: AtomicUsize,
+        started_uids: parking_lot::Mutex<Vec<String>>,
+    }
+
+    impl EchoBackend {
+        fn new(tx: Sender<SupervisorMsg>, echo: bool, fail_start: bool) -> Arc<Self> {
+            Arc::new(Self {
+                tx,
+                echo,
+                fail_start,
+                fail_first: AtomicUsize::new(0),
+                fail_set_default: AtomicBool::new(false),
+                devices: parking_lot::Mutex::new(vec![
+                    mock_device(100, "DeviceA", DeviceTransport::BuiltIn),
+                    mock_device(101, "DeviceB", DeviceTransport::Usb),
+                ]),
+                default_uid: parking_lot::Mutex::new("DeviceA".to_string()),
+                session_up: AtomicBool::new(false),
+                starts: AtomicUsize::new(0),
+                stops: AtomicUsize::new(0),
+                started_uids: parking_lot::Mutex::new(Vec::new()),
+            })
+        }
+        fn set_world(&self, devices: Vec<DeviceInfo>, default_uid: &str) {
+            *self.devices.lock() = devices;
+            *self.default_uid.lock() = default_uid.to_string();
+        }
+        fn echo_event(&self) {
+            if self.echo {
+                let _ = self.tx.send(SupervisorMsg::HalEvent {
+                    kind: HAL_DEVICES_CHANGED,
+                    device_id: 0,
+                });
+            }
+        }
+        fn starts(&self) -> usize {
+            self.starts.load(Ordering::SeqCst)
+        }
+        fn stops(&self) -> usize {
+            self.stops.load(Ordering::SeqCst)
+        }
+    }
+
+    impl AudioBackend for EchoBackend {
+        fn list_devices(&self) -> Vec<DeviceInfo> {
+            self.devices.lock().clone()
+        }
+        fn get_default_uid(&self) -> String {
+            self.default_uid.lock().clone()
+        }
+        fn set_default_uid(&self, uid: &str) -> Result<(), i32> {
+            if self.fail_set_default.load(Ordering::SeqCst) {
+                return Err(-1);
+            }
+            *self.default_uid.lock() = uid.to_string();
+            Ok(())
+        }
+        fn start_session(&self, uid: &str, _dsp: &Arc<DspEngine>) -> Result<(f64, u32), i32> {
+            let n = self.starts.fetch_add(1, Ordering::SeqCst) + 1;
+            self.started_uids.lock().push(uid.to_string());
+            self.echo_event();
+            if self.fail_start || n <= self.fail_first.load(Ordering::SeqCst) {
+                return Err(-1);
+            }
+            self.session_up.store(true, Ordering::SeqCst);
+            Ok((48000.0, 100))
+        }
+        fn stop_session(&self) {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            if self.session_up.swap(false, Ordering::SeqCst) {
+                self.echo_event();
+            }
+        }
+        fn any_other_process_active(&self) -> bool {
+            false
+        }
+    }
+
+    /// Keeps `io_callback_count` rising so the 400 ms watchdog leaves the session alone.
+    fn start_pump(dsp: Arc<DspEngine>) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let in_buf = [0.1f32; 512];
+            let mut out_l = [0.0f32; 256];
+            let mut out_r = [0.0f32; 256];
+            while !stop_c.load(Ordering::Relaxed) {
+                unsafe {
+                    dsp.push_tap_input(in_buf.as_ptr(), in_buf.as_ptr().add(1), 2, 256, 48000.0);
+                    dsp.render_output_planar(out_l.as_mut_ptr(), out_r.as_mut_ptr(), 256, 48000.0);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        (stop, handle)
+    }
+
+    struct Harness {
+        backend: Arc<EchoBackend>,
+        tx: Sender<SupervisorMsg>,
+        log: Arc<StatusLog>,
+        pump_stop: Arc<AtomicBool>,
+        pump: std::thread::JoinHandle<()>,
+        sup: std::thread::JoinHandle<()>,
+    }
+
+    impl Harness {
+        fn start(echo: bool, fail_start: bool) -> Self {
+            Self::start_with(echo, fail_start, |_| {})
+        }
+        fn start_with(echo: bool, fail_start: bool, configure: impl FnOnce(&EchoBackend)) -> Self {
+            Self::start_full(echo, fail_start, true, configure)
+        }
+        fn start_full(
+            echo: bool,
+            fail_start: bool,
+            pump_on: bool,
+            configure: impl FnOnce(&EchoBackend),
+        ) -> Self {
+            let (tx, rx) = unbounded();
+            let backend = EchoBackend::new(tx.clone(), echo, fail_start);
+            configure(&backend);
+            let dsp = Arc::new(DspEngine::new());
+            let (pump_stop, pump) = start_pump(Arc::clone(&dsp));
+            if !pump_on {
+                // No callbacks reach the supervisor: the pump thread exits at once
+                pump_stop.store(true, Ordering::Relaxed);
+            }
+            let log = Arc::new(StatusLog {
+                statuses: parking_lot::Mutex::new(Vec::new()),
+            });
+            let sup = ConnectionSupervisor::spawn(
+                Arc::new(RwLock::new(AppState::default())),
+                dsp,
+                rx,
+                tx.clone(),
+                backend.clone(),
+                log.clone(),
+            );
+            Self { backend, tx, log, pump_stop, pump, sup }
+        }
+        fn hal(&self, kind: u32) {
+            let _ = self.tx.send(SupervisorMsg::HalEvent { kind, device_id: 0 });
+        }
+        fn finish(self) {
+            let _ = self.tx.send(SupervisorMsg::Shutdown);
+            self.sup.join().unwrap();
+            self.pump_stop.store(true, Ordering::Relaxed);
+            self.pump.join().unwrap();
+        }
+    }
+
+    fn sleep_ms(ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+
+    #[test]
+    fn debounce_coalesces_10_rapid_hal_events_into_1_connect() {
+        let h = Harness::start(false, false);
+        sleep_ms(80);
+        let before = h.backend.starts();
+
+        // The default device really changes in the middle of the burst
+        for i in 0..10 {
+            if i == 2 {
+                *h.backend.default_uid.lock() = "DeviceB".to_string();
+            }
+            if i == 7 {
+                *h.backend.default_uid.lock() = "DeviceA".to_string();
+            }
+            h.hal(if i % 2 == 0 { HAL_DEFAULT_OUTPUT_CHANGED } else { HAL_DEVICES_CHANGED });
+            sleep_ms(8);
+        }
+
+        sleep_ms(320);
+        let after = h.backend.starts();
+        let uids = h.backend.started_uids.lock().clone();
+        h.finish();
+        assert_eq!(after - before, 1, "expected the burst to coalesce into 1 connect");
+        assert_eq!(uids.last().map(String::as_str), Some("DeviceA"));
+    }
+
+    #[test]
+    fn unchanged_hal_burst_causes_no_reconnect() {
+        let h = Harness::start(false, false);
+        sleep_ms(80);
+        for i in 0..10 {
+            h.hal(if i % 2 == 0 { HAL_DEFAULT_OUTPUT_CHANGED } else { HAL_DEVICES_CHANGED });
+            sleep_ms(8);
+        }
+        sleep_ms(320);
+        let (starts, stops) = (h.backend.starts(), h.backend.stops());
+        h.finish();
+        assert_eq!((starts, stops), (1, 0), "an unchanged device world must not reconnect");
+    }
+
+    #[test]
+    fn own_device_echo_does_not_reconnect_loop() {
+        let h = Harness::start(true, false);
+        sleep_ms(1500);
+        let (starts, stops) = (h.backend.starts(), h.backend.stops());
+        h.finish();
+        assert_eq!(starts, 1, "echoed device events must not trigger reconnects");
+        assert_eq!(stops, 0, "echoed device events must not stop the session");
+    }
+
+    #[test]
+    fn own_device_echo_does_not_prevent_error_state_after_failed_starts() {
+        let h = Harness::start(true, true);
+        let backoff_len = 6; // length of `backoff_ms` in the supervisor
+        let mut reached_error = false;
+        for _ in 0..200 {
+            if matches!(h.log.statuses.lock().last(), Some(ConnectionStatus::Error { .. })) {
+                reached_error = true;
+                break;
+            }
+            sleep_ms(50);
+        }
+        sleep_ms(400);
+        let starts = h.backend.starts();
+        h.finish();
+        assert!(reached_error, "failing starts must end in Error");
+        assert_eq!(starts, 1 + backoff_len, "echoes must not reset the retry counter");
+    }
+
+    #[test]
+    fn failed_default_override_does_not_reconnect_loop() {
+        let h = Harness::start_with(true, false, |b| {
+            *b.default_uid.lock() = "Ghost".to_string();
+            b.fail_set_default.store(true, Ordering::SeqCst);
+        });
+        // The override suppresses HAL events for 450 ms; send one echo after that has expired
+        sleep_ms(700);
+        h.hal(HAL_DEVICES_CHANGED);
+        sleep_ms(800);
+        let (starts, stops) = (h.backend.starts(), h.backend.stops());
+        h.finish();
+        assert_eq!(starts, 1, "a failed set_default_uid must not cause reconnects");
+        assert_eq!(stops, 0);
+    }
+
+    #[test]
+    fn session_without_callbacks_ends_in_error_after_bounded_starts() {
+        let h = Harness::start_full(false, false, false, |_| {});
+        let backoff_len = 6; // length of `backoff_ms` in the supervisor
+        let mut reached_error = false;
+        // Each attempt costs 400 ms of watchdog plus its backoff delay (about 9 s in total)
+        for _ in 0..400 {
+            if matches!(h.log.statuses.lock().last(), Some(ConnectionStatus::Error { .. })) {
+                reached_error = true;
+                break;
+            }
+            sleep_ms(50);
+        }
+        sleep_ms(600);
+        let starts = h.backend.starts();
+        h.finish();
+        assert!(reached_error, "a session that never delivers callbacks must end in Error");
+        assert_eq!(starts, 1 + backoff_len, "retries must be bounded, not endless");
+    }
+
+    #[test]
+    fn error_state_keeps_retrying_slowly_until_the_device_works() {
+        // Starts 1 to 8 fail (7 end in Error, the 8th is the first slow retry), the 9th succeeds
+        let h = Harness::start_with(false, false, |b| b.fail_first.store(8, Ordering::SeqCst));
+        let mut reached_error = false;
+        for _ in 0..200 {
+            if matches!(h.log.statuses.lock().last(), Some(ConnectionStatus::Error { .. })) {
+                reached_error = true;
+                break;
+            }
+            sleep_ms(50);
+        }
+        assert!(reached_error, "backoff must end in Error first");
+        // A fast loop would have started again long ago
+        sleep_ms(700);
+        assert_eq!(h.backend.starts(), 7, "retries after Error must be slow");
+
+        let mut connected = false;
+        for _ in 0..300 {
+            if matches!(h.log.statuses.lock().last(), Some(ConnectionStatus::Connected { .. })) {
+                connected = true;
+                break;
+            }
+            sleep_ms(50);
+        }
+        let starts = h.backend.starts();
+        h.finish();
+        assert!(connected, "slow retries must eventually connect");
+        assert_eq!(starts, 9);
+    }
+
+    #[test]
+    fn overdue_connect_while_asleep_does_not_spin_and_wake_reconnects() {
+        let (tx, rx) = unbounded();
+        let backend = EchoBackend::new(tx.clone(), false, false);
+        let dsp = Arc::new(DspEngine::new());
+        let (pump_stop, pump) = start_pump(Arc::clone(&dsp));
+        let backend_c: Arc<dyn AudioBackend> = backend.clone();
+        let notifier: Arc<dyn UiNotifier> = Arc::new(StatusLog {
+            statuses: parking_lot::Mutex::new(Vec::new()),
+        });
+        let state = Arc::new(RwLock::new(AppState::default()));
+        let tx_c = tx.clone();
+        // The loop runs on this thread, so its iteration counter can be read when it returns
+        let sup = std::thread::spawn(move || {
+            run_supervisor_loop_with_interval(state, dsp, rx, tx_c, backend_c, notifier, Duration::from_secs(2));
+            LOOP_ITERATIONS.with(|c| c.get())
+        });
+
+        sleep_ms(300);
+        let _ = tx.send(SupervisorMsg::HalEvent { kind: HAL_WILL_SLEEP, device_id: 0 });
+        sleep_ms(50);
+        let _ = tx.send(SupervisorMsg::ReconnectNow);
+        // The connect is overdue after 50 ms but may not run while asleep
+        sleep_ms(500);
+        assert_eq!(backend.starts(), 1, "no connect while asleep");
+
+        let _ = tx.send(SupervisorMsg::HalEvent { kind: HAL_DID_WAKE, device_id: 0 });
+        sleep_ms(1000);
+        let starts = backend.starts();
+        let _ = tx.send(SupervisorMsg::Shutdown);
+        let iterations = sup.join().unwrap();
+        pump_stop.store(true, Ordering::Relaxed);
+        pump.join().unwrap();
+        assert_eq!(starts, 2, "wake must reconnect");
+        assert!(iterations < 100, "supervisor loop spun {iterations} times");
+    }
+
+    #[test]
+    fn devices_returning_with_same_ids_after_empty_list_reconnect() {
+        let h = Harness::start(false, false);
+        sleep_ms(300);
+        // A real change schedules a connect; the list then goes empty before that connect runs
+        *h.backend.default_uid.lock() = "DeviceB".to_string();
+        h.hal(HAL_DEFAULT_OUTPUT_CHANGED);
+        sleep_ms(50);
+        let both = h.backend.devices.lock().clone();
+        h.backend.set_world(Vec::new(), "");
+        sleep_ms(350);
+        assert_eq!(h.backend.starts(), 1, "no device is available, so no start");
+        h.backend.set_world(both, "DeviceB");
+        h.hal(HAL_DEVICES_CHANGED);
+        sleep_ms(500);
+        let starts = h.backend.starts();
+        let uids = h.backend.started_uids.lock().clone();
+        h.finish();
+        assert_eq!(starts, 2, "devices coming back must reconnect");
+        assert_eq!(uids.last().map(String::as_str), Some("DeviceB"));
+    }
+
+    #[test]
+    fn notifier_may_lock_state_while_eq_is_switched_off() {
+        struct LockingNotifier {
+            state: Arc<RwLock<AppState>>,
+            saw_bypassed: AtomicBool,
+        }
+        impl UiNotifier for LockingNotifier {
+            fn on_status_and_devices(&self, s: &ConnectionStatus, _d: &[DeviceInfo], _sc: bool) {
+                // The real notifier reads `state`; a write lock would deadlock if the caller held a read guard
+                let _w = self.state.write();
+                if matches!(s, ConnectionStatus::Bypassed) {
+                    self.saw_bypassed.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let (tx, rx) = unbounded();
+        let backend = EchoBackend::new(tx.clone(), false, false);
+        let state = Arc::new(RwLock::new(AppState::default()));
+        let dsp = Arc::new(DspEngine::new());
+        let (pump_stop, pump) = start_pump(Arc::clone(&dsp));
+        let notifier = Arc::new(LockingNotifier {
+            state: Arc::clone(&state),
+            saw_bypassed: AtomicBool::new(false),
+        });
+        let sup = ConnectionSupervisor::spawn(
+            Arc::clone(&state),
+            dsp,
+            rx,
+            tx.clone(),
+            backend.clone(),
+            notifier.clone(),
+        );
+
+        sleep_ms(300);
+        state.write().enabled = false;
+        let _ = tx.send(SupervisorMsg::StateUpdated);
+        let mut done = false;
+        for _ in 0..40 {
+            if notifier.saw_bypassed.load(Ordering::SeqCst) {
+                done = true;
+                break;
+            }
+            sleep_ms(50);
+        }
+        // On failure the supervisor thread is stuck, so do not join it
+        assert!(done, "supervisor hung while switching EQ off");
+        // Read before Shutdown, which always calls stop_session too
+        let stops = backend.stops();
+        let _ = tx.send(SupervisorMsg::Shutdown);
+        sup.join().unwrap();
+        pump_stop.store(true, Ordering::Relaxed);
+        pump.join().unwrap();
+        assert_eq!(stops, 1, "EQ off must release the session");
+    }
+
+    #[test]
+    fn active_device_disappearing_reconnects_once_to_new_default() {
+        let h = Harness::start(true, false);
+        sleep_ms(300);
+        h.backend
+            .set_world(vec![mock_device(101, "DeviceB", DeviceTransport::Usb)], "DeviceB");
+        h.hal(HAL_DEVICES_CHANGED);
+        h.hal(HAL_DEFAULT_OUTPUT_CHANGED);
+        sleep_ms(700);
+        let (starts, stops) = (h.backend.starts(), h.backend.stops());
+        let uids = h.backend.started_uids.lock().clone();
+        h.finish();
+        assert_eq!((starts, stops), (2, 1), "exactly one reconnect expected");
+        assert_eq!(uids, vec!["DeviceA".to_string(), "DeviceB".to_string()]);
+    }
+
+    #[test]
+    fn same_uid_with_new_id_reconnects_once() {
+        let h = Harness::start(true, false);
+        sleep_ms(300);
+        h.backend.set_world(
+            vec![
+                mock_device(200, "DeviceA", DeviceTransport::BuiltIn),
+                mock_device(101, "DeviceB", DeviceTransport::Usb),
+            ],
+            "DeviceA",
+        );
+        h.hal(HAL_DEVICES_CHANGED);
+        sleep_ms(700);
+        let (starts, stops) = (h.backend.starts(), h.backend.stops());
+        h.finish();
+        assert_eq!((starts, stops), (2, 1), "a new device id for the same uid is a real change");
+    }
+
+    #[test]
+    fn paused_audio_never_disconnects_active_session() {
+        struct PausedMockBackend {
+            stop_calls: AtomicUsize,
+            devices: Vec<DeviceInfo>,
+        }
+        impl AudioBackend for PausedMockBackend {
+            fn list_devices(&self) -> Vec<DeviceInfo> {
+                self.devices.clone()
+            }
+            fn get_default_uid(&self) -> String {
+                self.devices[0].uid.clone()
+            }
+            fn set_default_uid(&self, _uid: &str) -> Result<(), i32> {
+                Ok(())
+            }
+            fn start_session(&self, _uid: &str, _dsp: &Arc<DspEngine>) -> Result<(f64, u32), i32> {
+                Ok((48000.0, 100))
+            }
+            fn stop_session(&self) {
+                self.stop_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            fn any_other_process_active(&self) -> bool {
+                true
+            }
+        }
+
+        struct RecordingNotifier {
+            statuses: parking_lot::Mutex<Vec<ConnectionStatus>>,
+        }
+        impl UiNotifier for RecordingNotifier {
+            fn on_status_and_devices(&self, s: &ConnectionStatus, _d: &[DeviceInfo], _sc: bool) {
+                self.statuses.lock().push(s.clone());
+            }
+        }
+
+        let state = Arc::new(RwLock::new(AppState::default()));
+        let dsp = Arc::new(DspEngine::new());
+        let backend = Arc::new(PausedMockBackend {
+            stop_calls: AtomicUsize::new(0),
+            devices: vec![DeviceInfo {
+                id: 100,
+                uid: "BuiltInSpeakerDevice".to_string(),
+                name: "Test Speakers".to_string(),
+                transport: DeviceTransport::BuiltIn,
+                sample_rate: 48000.0,
+                output_channels: 2,
+                is_alive: true,
+                is_default: true,
+                hardware_volume: Some(0.5),
+                is_muted: false,
+                is_headphones: false,
+            }],
+        });
+        let notifier = Arc::new(RecordingNotifier {
+            statuses: parking_lot::Mutex::new(Vec::new()),
+        });
+        let (tx, rx) = unbounded();
+
+        let dsp_pump = Arc::clone(&dsp);
+        let pump_stop = Arc::new(AtomicBool::new(false));
+        let pump_stop_clone = Arc::clone(&pump_stop);
+        let emit_non_zero = Arc::new(AtomicBool::new(false));
+        let emit_non_zero_clone = Arc::clone(&emit_non_zero);
+
+        let pump = std::thread::spawn(move || {
+            let mut in_buf = [0.0f32; 512];
+            let mut out_l = [0.0f32; 256];
+            let mut out_r = [0.0f32; 256];
+            while !pump_stop_clone.load(Ordering::Relaxed) {
+                let amp = if emit_non_zero_clone.load(Ordering::Relaxed) {
+                    0.25f32
+                } else {
+                    0.0f32
+                };
+                in_buf.fill(amp);
+                unsafe {
+                    dsp_pump.push_tap_input(in_buf.as_ptr(), in_buf.as_ptr().add(1), 2, 256, 48000.0);
+                    dsp_pump.render_output_planar(out_l.as_mut_ptr(), out_r.as_mut_ptr(), 256, 48000.0);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let state_c = Arc::clone(&state);
+        let dsp_c = Arc::clone(&dsp);
+        let rx_c = rx;
+        let tx_c = tx.clone();
+        let backend_c: Arc<dyn AudioBackend> = backend.clone();
+        let notifier_c: Arc<dyn UiNotifier> = notifier.clone();
+        let handle = std::thread::spawn(move || {
+            run_supervisor_loop_with_interval(
+                state_c,
+                dsp_c,
+                rx_c,
+                tx_c,
+                backend_c,
+                notifier_c,
+                Duration::from_millis(80),
+            );
+        });
+
+        // 1. Wait through >4 silent checks while never having seen non-zero audio
+        std::thread::sleep(Duration::from_millis(480));
+        assert_eq!(
+            backend.stop_calls.load(Ordering::SeqCst),
+            0,
+            "silent audio must never stop the active tap session"
+        );
+        let saw_perm = notifier
+            .statuses
+            .lock()
+            .iter()
+            .any(|s| matches!(s, ConnectionStatus::PermissionRequired { .. }));
+        assert!(saw_perm, "expected non-destructive PermissionRequired banner before any non-zero audio");
+
+        // 2. Now emit non-zero audio briefly so permission is confirmed, then pause back to silence
+        emit_non_zero.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(120));
+        emit_non_zero.store(false, Ordering::Relaxed);
+        notifier.statuses.lock().clear();
+        std::thread::sleep(Duration::from_millis(320));
+
+        assert_eq!(
+            backend.stop_calls.load(Ordering::SeqCst),
+            0,
+            "paused audio after active playback must not stop tap"
+        );
+        let statuses = notifier.statuses.lock();
+        assert!(
+            statuses
+                .iter()
+                .all(|s| matches!(s, ConnectionStatus::Connected { .. })),
+            "paused playback must remain Connected, got: {:?}",
+            *statuses
+        );
+        drop(statuses);
+
+        pump_stop.store(true, Ordering::Relaxed);
+        pump.join().unwrap();
+        let _ = tx.send(SupervisorMsg::Shutdown);
+        handle.join().unwrap();
+    }
+}
