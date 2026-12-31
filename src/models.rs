@@ -206,6 +206,17 @@ pub struct DeviceInfo {
     pub is_headphones: bool,
 }
 
+/// The effects that are remembered for each output device.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Effects {
+    pub spatial_enabled: bool,
+    pub spatial_space: String,
+    pub spatial_amount: f64,
+    pub clear_voice: String,
+    pub night_mode: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DevicePolicy {
@@ -214,6 +225,9 @@ pub struct DevicePolicy {
     pub auto_select: bool,
     pub linked_preset_id: Option<String>,
     pub digital_gain: f32,
+    /// Effects as they were when this device was last in use; none for a device that never had its turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects: Option<Effects>,
 }
 
 impl Default for DevicePolicy {
@@ -224,6 +238,7 @@ impl Default for DevicePolicy {
             auto_select: true,
             linked_preset_id: None,
             digital_gain: 1.0,
+            effects: None,
         }
     }
 }
@@ -305,6 +320,43 @@ pub struct AppState {
     pub spatial_amount: f64,
     /// Clear voice: "off", "low" or "high" (a tolerant string like `theme`).
     pub clear_voice: String,
+    /// Night mode, same levels.
+    pub night_mode: String,
+    /// The device that the effects above belong to (see `switch_effects_to`).
+    pub effects_device: Option<String>,
+}
+
+impl AppState {
+    fn effects(&self) -> Effects {
+        Effects {
+            spatial_enabled: self.spatial_enabled,
+            spatial_space: self.spatial_space.clone(),
+            spatial_amount: self.spatial_amount,
+            clear_voice: self.clear_voice.clone(),
+            night_mode: self.night_mode.clone(),
+        }
+    }
+
+    /// Another output device takes over: keeps the effects of the one before and brings back those of `uid`. A device
+    /// without any starts with the current ones. True if something changed.
+    pub fn switch_effects_to(&mut self, uid: &str) -> bool {
+        if self.effects_device.as_deref() == Some(uid) {
+            return false;
+        }
+        let current = self.effects();
+        if let Some(p) = self.effects_device.as_ref().and_then(|d| self.device_policies.get_mut(d)) {
+            p.effects = Some(current);
+        }
+        if let Some(e) = self.device_policies.get(uid).and_then(|p| p.effects.clone()) {
+            self.spatial_enabled = e.spatial_enabled;
+            self.spatial_space = e.spatial_space;
+            self.spatial_amount = if e.spatial_amount.is_finite() { e.spatial_amount.clamp(0.0, 100.0) } else { 50.0 };
+            self.clear_voice = e.clear_voice;
+            self.night_mode = e.night_mode;
+        }
+        self.effects_device = Some(uid.to_string());
+        true
+    }
 }
 
 impl Default for AppState {
@@ -333,6 +385,8 @@ impl Default for AppState {
             spatial_space: "studio".to_string(),
             spatial_amount: 50.0,
             clear_voice: "off".to_string(),
+            night_mode: "off".to_string(),
+            effects_device: None,
         }
     }
 }

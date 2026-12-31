@@ -91,6 +91,7 @@ enum IpcCmd {
     SetAutoGain { enabled: bool },
     SetSpatial { enabled: bool, space: String, amount: f64 },
     SetClearVoice { level: String },
+    SetNightMode { level: String },
     SetPreamp { db: f64 },
     SetBalance { balance: f64 },
     SetSpectrumEnabled { enabled: bool },
@@ -403,6 +404,7 @@ impl AppRuntime {
             "enabled": st.enabled,
             "devices": dev_items,
             "presets": preset_items,
+            "effects": tray_effects(&st),
         });
         if let Ok(c) = CString::new(tray_json.to_string()) {
             unsafe { enoia_ui_update_tray(c.as_ptr()) };
@@ -477,6 +479,11 @@ impl AppRuntime {
             }
             IpcCmd::SetClearVoice { level } => {
                 self.state.write().clear_voice = voice::normalise(&level).to_string();
+                save = true;
+                notify_dsp = true;
+            }
+            IpcCmd::SetNightMode { level } => {
+                self.state.write().night_mode = voice::normalise(&level).to_string();
                 save = true;
                 notify_dsp = true;
             }
@@ -739,6 +746,7 @@ impl AppRuntime {
                         .find(|d| d.uid == uid)
                         .map(|d| d.name.clone())
                         .unwrap_or_else(|| uid.clone());
+                    let effects = st.device_policies.get(&uid).and_then(|p| p.effects.clone());
                     st.device_policies.insert(
                         uid.clone(),
                         DevicePolicy {
@@ -747,6 +755,7 @@ impl AppRuntime {
                             auto_select,
                             linked_preset_id,
                             digital_gain: digital_gain.clamp(0.0, 1.5),
+                            effects,
                         },
                     );
                 }
@@ -789,6 +798,13 @@ impl AppRuntime {
             if *self.ui_ready.read() {
                 self.push_full_snapshot_to_ui();
             }
+        } else if apply_tray_effect(&mut self.state.write(), action) {
+            let _ = save_state(&self.state.read());
+            let _ = self.sup_tx.send(SupervisorMsg::StateUpdated);
+            self.push_tray_update();
+            if *self.ui_ready.read() {
+                self.push_full_snapshot_to_ui();
+            }
         } else if action == "reconnect" {
             let _ = self.sup_tx.send(SupervisorMsg::ReconnectNow);
         } else if let Some(uid) = action.strip_prefix("select_device:") {
@@ -814,6 +830,37 @@ impl AppRuntime {
             }
         }
     }
+}
+
+/// The Effects menu of the menu bar icon: titles, check marks and the action each entry sends back.
+fn tray_effects(st: &AppState) -> serde_json::Value {
+    let levels = |key: &str, now: &str| -> Vec<serde_json::Value> {
+        [("off", "Off"), ("low", "Low"), ("high", "High")]
+            .iter()
+            .map(|(id, t)| {
+                serde_json::json!({ "title": t, "action": format!("{key}:{id}"), "checked": voice::normalise(now) == *id })
+            })
+            .collect()
+    };
+    serde_json::json!([
+        { "title": "Spatial Audio", "action": "spatial:toggle", "checked": st.spatial_enabled },
+        { "title": "Clear Voice", "items": levels("clear_voice", &st.clear_voice) },
+        { "title": "Night Mode", "items": levels("night_mode", &st.night_mode) },
+    ])
+}
+
+/// Carries out an action of `tray_effects`; false if it is not one.
+fn apply_tray_effect(st: &mut AppState, action: &str) -> bool {
+    if action == "spatial:toggle" {
+        st.spatial_enabled = !st.spatial_enabled;
+    } else if let Some(level) = action.strip_prefix("clear_voice:") {
+        st.clear_voice = voice::normalise(level).to_string();
+    } else if let Some(level) = action.strip_prefix("night_mode:") {
+        st.night_mode = voice::normalise(level).to_string();
+    } else {
+        return false;
+    }
+    true
 }
 
 /// Adds presets that come from outside the app: values limited to what the controls can show, new ids only.
@@ -1071,12 +1118,33 @@ mod tests {
             json!({"cmd": "setDeviceMute", "uid": "u", "muted": true}),
             json!({"cmd": "updateDevicePolicy", "uid": "u", "autoSelect": true, "linkedPresetId": null, "digitalGain": 1.0}),
             json!({"cmd": "setClearVoice", "level": "low"}),
+            json!({"cmd": "setNightMode", "level": "high"}),
             json!({"cmd": "reconnect"}),
             json!({"cmd": "openAudioCaptureSettings"}),
         ];
         for c in cases {
             parse(c);
         }
+    }
+
+    #[test]
+    fn every_effect_in_the_tray_menu_does_something_and_shows_it() {
+        let mut st = AppState::default();
+        assert!(!apply_tray_effect(&mut st, "reconnect"));
+        let entries = |st: &AppState| -> Vec<(String, bool)> {
+            let v = tray_effects(st);
+            v.as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|e| e["items"].as_array().cloned().unwrap_or_else(|| vec![e.clone()]))
+                .map(|e| (e["action"].as_str().unwrap().to_string(), e["checked"].as_bool().unwrap()))
+                .collect()
+        };
+        for (action, _) in entries(&st) {
+            assert!(apply_tray_effect(&mut st, &action), "{action}");
+            assert!(entries(&st).contains(&(action.clone(), true)), "{action} is not checked");
+        }
+        assert!(st.spatial_enabled && st.clear_voice == "high" && st.night_mode == "high");
     }
 
     #[test]

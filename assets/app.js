@@ -926,7 +926,7 @@
     }
     return { bands, preamp, skipped };
   }
-  function parseImport(text) {
+  function parseImport(text, title = "Imported EQ", taken = []) {
     const stamp = Date.now();
     if (/^\s*[[{]/.test(text)) {
       let data;
@@ -939,9 +939,9 @@
     if (!bands.length) return { error: "No presets found. Paste text exported from Enoia EQ, or an AutoEq parametric EQ." };
     if (bands.length > MAX_BANDS) return { error: `This EQ has ${bands.length} filters. Enoia EQ can use up to ${MAX_BANDS}.` };
     if (skipped) return { error: `${skipped} of the filters are of a type that Enoia EQ doesn't have.` };
-    const names = new Set((store.state?.presets || []).map((p) => p.name));
-    let name = "Imported EQ";
-    for (let n = 2; names.has(name); n++) name = `Imported EQ ${n}`;
+    const names = new Set([...(store.state?.presets || []), ...taken].map((p) => p.name));
+    let name = title;
+    for (let n = 2; names.has(name); n++) name = `${title} ${n}`;
     return { presets: [{
       id: `user-${stamp}-0`, name, mode: "expert", isFactory: false, basic: { bass: 0, mid: 0, treble: 0 },
       advanced: { global: 0, bands: Array(10).fill(0) }, expertGlobal: clamp(preamp, -24, 24), expertBands: bands,
@@ -986,6 +986,33 @@
     cancelEqDrags();
     postIpc("importPresetsJson", { json: JSON.stringify(r.presets) });
   }
+  // Files dropped on the window: preset exports or parametric EQs, which take their name from the file.
+  const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
+  const dropHint = (on) => $("#shell").classList.toggle("dropping", on);
+  document.addEventListener("dragover", (e) => {
+    e.preventDefault(); // without this the web view would open the file in place of the page
+    if (hasFiles(e)) { e.dataTransfer.dropEffect = dialogOpen() ? "none" : "copy"; dropHint(!dialogOpen()); }
+  });
+  document.addEventListener("dragleave", (e) => { if (!e.relatedTarget) dropHint(false); });
+  document.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    dropHint(false);
+    if (!hasFiles(e) || dialogOpen()) return;
+    const presets = [];
+    let problem = "";
+    for (const f of [...e.dataTransfer.files]) {
+      const title = f.name.replace(/\.[^.]*$/, "").replace(/[ _-]*ParametricEQ$/i, "").trim().slice(0, 60) || undefined;
+      const r = f.size > 1e6 ? { error: "The file is too large for a preset." } : parseImport(await f.text().catch(() => ""), title, presets);
+      if (r.error) problem = `${f.name}: ${r.error}`;
+      else presets.push(...r.presets);
+    }
+    if (presets.length) {
+      closeMenus(false);
+      cancelEqDrags();
+      postIpc("importPresetsJson", { json: JSON.stringify(presets.map((p, i) => ({ ...p, id: `user-${Date.now()}-${i}` }))) });
+    }
+    if (problem) showToast(problem, "warn");
+  });
   $("#ioCancel").addEventListener("click", closeIo);
   $("#ioOk").addEventListener("click", submitIo);
   $("#ioText").addEventListener("input", () => { $("#ioOk").disabled = !ioExport && !$("#ioText").value.trim(); setText($("#ioErr"), ""); });
@@ -1823,8 +1850,10 @@
   };
   // Segmented controls in the options popover: the value shown and what a click does.
   let optPage = "audio";
+  const level = (v) => (["low", "high"].includes(v) ? v : "off");
   const OPTSEG = {
-    voice: { get: (s) => (["low", "high"].includes(s.clearVoice) ? s.clearVoice : "off"), set(s, v) { s.clearVoice = v; postIpc("setClearVoice", { level: v }); } },
+    voice: { get: (s) => level(s.clearVoice), set(s, v) { s.clearVoice = v; postIpc("setClearVoice", { level: v }); } },
+    night: { get: (s) => level(s.nightMode), set(s, v) { s.nightMode = v; postIpc("setNightMode", { level: v }); } },
     bw: { get: (s) => s.bandwidthUnit, set(s, v) { s.bandwidthUnit = v; postIpc("setBandwidthUnit", { unit: v }); strips.forEach((_, i) => syncStrip(i)); } },
     page: { get: () => optPage, set(_, v) { showOptPage(v); } },
     theme: { get: () => themePref(), set(s, v) { s.theme = v; postIpc("setTheme", { theme: v }); renderTheme(); } },
@@ -1925,8 +1954,9 @@
     const sw = (k, id, desc) => `<button type="button" class="switch" role="switch" aria-checked="false" aria-labelledby="${id}"${desc ? ` aria-describedby="${desc}"` : ""} data-opt="${k}"><span class="thumb"></span></button>`;
     const seg = (key, aria, items) => `<div class="seg sm" role="radiogroup" ${aria} data-optseg="${key}">` +
       items.map(([v, t]) => `<button type="button" role="radio" aria-checked="false" data-v="${v}"><span class="lbl">${t}</span></button>`).join("") + `</div>`;
+    const LEVELS = [["off", "Off"], ["low", "Low"], ["high", "High"]];
     m.innerHTML =
-      `<div class="g pages">` + seg("page", 'aria-label="Options pages"', [["audio", "Audio"], ["spatial", "Spatial"], ["app", "App"]]) + `</div>` +
+      `<div class="g pages">` + seg("page", 'aria-label="Options pages"', [["audio", "Audio"], ["spatial", "Effects"], ["app", "App"]]) + `</div>` +
       `<div data-page="audio">` +
       `<div class="g">` +
       `<div class="orow">${lab("o-auto", "Auto-select when connected", "Lets macOS use this device as the output when it connects.")}${sw("autopick", "o-auto", "o-auto-d")}</div>` +
@@ -1949,7 +1979,9 @@
       `<div class="orow">${lab("o-space", "Space", "Surround adds virtual speakers beside, behind and above you. They need headphones; on speakers you only hear the room.")}<button type="button" class="menu-btn" id="spaceBtn" aria-haspopup="menu" aria-expanded="false" aria-labelledby="o-space spaceTxt"><span class="txt" id="spaceTxt"></span>${icon("i-chev", "s chev")}</button></div>` +
       `<div class="orow">${lab("o-amt", "Amount", "How much of the room you hear. Double-click for the default.")}<div id="spAmt"></div><output class="num" id="spAmtVal" for="spAmt"></output></div>` +
       `</div><div class="g">` +
-      `<div class="orow">${lab("o-voice", "Clear voice", "Brings speech in films and podcasts forward. Works on speakers and headphones, also with Spatial Audio off.")}${seg("voice", 'aria-labelledby="o-voice" aria-describedby="o-voice-d"', [["off", "Off"], ["low", "Low"], ["high", "High"]])}</div>` +
+      `<div class="orow">${lab("o-voice", "Clear voice", "Brings speech in films and podcasts forward. Works on speakers and headphones, also with Spatial Audio off.")}${seg("voice", 'aria-labelledby="o-voice" aria-describedby="o-voice-d"', LEVELS)}</div>` +
+      `<div class="orow">${lab("o-night", "Night mode", "Raises quiet passages and lowers loud ones, for films at a low volume.")}${seg("night", 'aria-labelledby="o-night" aria-describedby="o-night-d"', LEVELS)}</div>` +
+      `</div><div class="g"><p class="note">Effects are remembered for each output device.</p>` +
       `</div></div>` +
       `<div data-page="app" hidden>` +
       `<div class="g">` +

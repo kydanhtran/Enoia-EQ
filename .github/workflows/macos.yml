@@ -30,11 +30,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: ./build_app.sh
-      # ditto keeps the signature and the executable bit, which a plain artifact upload drops
-      - run: ditto -c -k --keepParent "target/bundle.noindex/Enoia EQ.app" Enoia-EQ.zip
+      # Builds the app, packs it and checks the disk image from a mounted copy
+      - run: scripts/make_dmg.sh
       - uses: actions/upload-artifact@v4
         with:
           name: Enoia-EQ
-          path: Enoia-EQ.zip
+          path: dist/*.dmg
+          if-no-files-found: error
           retention-days: 14

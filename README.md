@@ -13,10 +13,15 @@ A system-wide equalizer for macOS 14.2 or later, written in Rust. It has three m
 Places a stereo recording in a room: a light headphone crossfeed, early reflections and a room tail, with four spaces and one Amount slider. A fifth space, Surround, also plays the sides of the mix from six virtual loudspeakers beside, behind and above you, using a model of the head; the centred voice stays where it is. On speakers Spatial Audio only adds the room. It does not do head tracking or Dolby Atmos, because the app receives the finished stereo mix.
 
 ## Clear voice
-In the Spatial options, for films and podcasts: raises the centre of the mix between about 0.8 and 4 kHz, where speech is, and lowers the sides there (Low or High). It works on speakers and headphones and does not need Spatial Audio. A recording in mono only gets the lift in that band, because nothing separates the voice from the rest.
+Under Options > Effects, for films and podcasts: raises the centre of the mix between about 0.8 and 4 kHz, where speech is, and lowers the sides there (Low or High). It works on speakers and headphones and does not need Spatial Audio. A recording in mono only gets the lift in that band, because nothing separates the voice from the rest.
+
+## Night mode
+Also under Effects: raises quiet passages and lowers loud ones (Low or High), so a film can be followed at a low volume. Pauses and hiss are not raised.
+
+Spatial Audio, Clear voice and Night mode are remembered for each output device, so headphones can use Surround while the speakers stay plain. They are also in the menu of the menu bar icon.
 
 ## Presets: import and export
-The menu next to "Save as new" exports one preset or all of yours as text, and imports that text again. It also accepts a parametric EQ in the Equalizer APO format, which is what [AutoEq](https://github.com/jaakkopasanen/AutoEq) offers for many headphones: paste the contents of its `ParametricEQ.txt`. The same menu has Undo and Redo (⌘Z and ⇧⌘Z).
+The menu next to "Save as new" exports one preset or all of yours as text, and imports that text again. It also accepts a parametric EQ in the Equalizer APO format, which is what [AutoEq](https://github.com/jaakkopasanen/AutoEq) offers for many headphones: paste the contents of its `ParametricEQ.txt`, or drop the file on the window. The same menu has Undo and Redo (⌘Z and ⇧⌘Z).
 
 ## How it works
 Enoia EQ uses the CoreAudio Process Tap API (`CATapDescription`) with a private aggregate device. It does not install a virtual audio driver. It follows the macOS default output, so the hardware volume keys, Control Center and Bluetooth devices keep working as usual. It changes that default only when you choose another device in the app, or when the current one is a virtual device or has auto-select turned off.

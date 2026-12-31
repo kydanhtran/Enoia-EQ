@@ -1809,6 +1809,25 @@ static NSBezierPath *enoia_logo_path(void) {
     }
 }
 
+/// Entries have a title and either an action with a check mark or a list of further entries ("items").
+- (NSMenu *)menuWithEntries:(NSArray *)entries {
+    NSMenu *menu = [[NSMenu alloc] init];
+    for (NSDictionary *e in entries) {
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:(e[@"title"] ?: @"") action:nil keyEquivalent:@""];
+        NSArray *items = e[@"items"];
+        if ([items isKindOfClass:[NSArray class]]) {
+            item.submenu = [self menuWithEntries:items];
+        } else {
+            item.action = @selector(onTrayActionItem:);
+            item.target = self;
+            item.state = [e[@"checked"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+            item.representedObject = e[@"action"];
+        }
+        [menu addItem:item];
+    }
+    return menu;
+}
+
 - (void)rebuildTrayMenu:(NSDictionary *)info {
     NSMenu *menu = self.trayMenu;
     [menu removeAllItems];
@@ -1876,6 +1895,13 @@ static NSBezierPath *enoia_logo_path(void) {
         }
         preParent.submenu = preSub;
         [menu addItem:preParent];
+    }
+
+    NSArray *effects = info[@"effects"];
+    if ([effects isKindOfClass:[NSArray class]] && effects.count > 0) {
+        NSMenuItem *fxParent = [[NSMenuItem alloc] initWithTitle:@"Effects" action:nil keyEquivalent:@""];
+        fxParent.submenu = [self menuWithEntries:effects];
+        [menu addItem:fxParent];
     }
 
     [menu addItem:[NSMenuItem separatorItem]];

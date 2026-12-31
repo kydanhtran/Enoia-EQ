@@ -191,6 +191,7 @@ fn ensure_device_policies(state: &mut AppState, devices: &[DeviceInfo]) -> bool 
                     auto_select: default_auto,
                     linked_preset_id: None,
                     digital_gain: 1.0,
+                    effects: None,
                 },
             );
             changed = true;
@@ -606,6 +607,10 @@ fn run_supervisor_loop_with_interval(
                 {
                     let mut st = state.write();
                     if drop_stale_boost(&mut st, &target_dev) {
+                        preset_switched = true;
+                        let _ = save_state(&st);
+                    }
+                    if st.switch_effects_to(&target_dev.uid) {
                         preset_switched = true;
                         let _ = save_state(&st);
                     }
@@ -1692,6 +1697,40 @@ mod tests {
         let band = r.state.read().working_advanced.bands[0];
         r.finish();
         assert_eq!(band, 4.0, "applied again after the device came back");
+    }
+
+    #[test]
+    fn each_device_keeps_its_own_effects() {
+        let r = SwitchRig::start(0, HEALTH);
+        let set = |space: &str, night: &str| {
+            let mut st = r.state.write();
+            st.spatial_enabled = true;
+            st.spatial_space = space.to_string();
+            st.night_mode = night.to_string();
+        };
+        let get = || {
+            let st = r.state.read();
+            (st.spatial_enabled, st.spatial_space.clone(), st.night_mode.clone())
+        };
+        let on = |space: &str, night: &str| (true, space.to_string(), night.to_string());
+        set("surround", "off");
+        r.select("TV");
+        sleep_ms(500);
+        assert_eq!(get(), on("surround", "off"), "a device without its own effects starts with the current ones");
+        set("studio", "high");
+        r.off_and_on();
+        r.send(SupervisorMsg::ReconnectNow);
+        sleep_ms(200);
+        assert_eq!(get(), on("studio", "high"), "a reconnect changes nothing");
+        r.select("Speakers");
+        sleep_ms(500);
+        let back = get();
+        r.select("TV");
+        sleep_ms(500);
+        let again = get();
+        r.finish();
+        assert_eq!(back, on("surround", "off"));
+        assert_eq!(again, on("studio", "high"));
     }
 
     #[test]

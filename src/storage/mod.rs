@@ -194,7 +194,7 @@ mod tests {
     use crate::models::DevicePolicy;
     use serde_json::{json, Value};
 
-    const NEW_KEYS: [&str; 6] = ["popoverMode", "alwaysOnTop", "spatialEnabled", "spatialSpace", "spatialAmount", "clearVoice"];
+    const NEW_KEYS: [&str; 8] = ["popoverMode", "alwaysOnTop", "spatialEnabled", "spatialSpace", "spatialAmount", "clearVoice", "nightMode", "effectsDevice"];
 
     fn strip_new_keys(v: &mut Value) {
         for k in NEW_KEYS {
@@ -219,6 +219,7 @@ mod tests {
                 auto_select: true,
                 linked_preset_id: Some("user-1".to_string()),
                 digital_gain: -3.0,
+                effects: None,
             },
         );
         st
@@ -230,7 +231,7 @@ mod tests {
         strip_new_keys(&mut original);
         let loaded: AppState = serde_json::from_value(original.clone()).expect("old file loads");
         assert_eq!(loaded.theme, "dark");
-        assert!(!loaded.popover_mode && !loaded.always_on_top && loaded.clear_voice == "off");
+        assert!(!loaded.popover_mode && !loaded.always_on_top && loaded.clear_voice == "off" && loaded.night_mode == "off");
         assert!(loaded.presets.iter().any(|p| p.id == "user-1"));
         assert_eq!(loaded.device_policies["uid-1"].digital_gain, -3.0);
         let mut again = serde_json::to_value(&loaded).unwrap();
