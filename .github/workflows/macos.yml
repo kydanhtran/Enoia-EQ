@@ -1,0 +1,40 @@
+name: macOS
+
+on:
+  push:
+    branches: [main, "claude/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --locked
+
+  app:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: ./build_app.sh
+      # ditto keeps the signature and the executable bit, which a plain artifact upload drops
+      - run: ditto -c -k --keepParent "target/bundle.noindex/Enoia EQ.app" Enoia-EQ.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Enoia-EQ
+          path: Enoia-EQ.zip
+          retention-days: 14
