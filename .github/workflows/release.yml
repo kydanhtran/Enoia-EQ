@@ -1,7 +1,9 @@
 name: Release
 
-# Push a tag such as v1.2.0. It needs the same version in Cargo.toml and a text in docs/releases/1.2.0.md.
+# Releases the version in Cargo.toml; it needs a text in docs/releases/<version>.md. Start it with "Run workflow" on
+# main, which also makes the tag, or push the tag, such as v1.2.0.
 on:
+  workflow_dispatch:
   push:
     tags: ["v*"]
 
@@ -19,7 +21,10 @@ jobs:
       - name: Check version and release text
         run: |
           version="$(awk -F'"' '/^version/{print $2; exit}' Cargo.toml)"
-          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "Tag $GITHUB_REF_NAME, but Cargo.toml says $version" >&2; exit 1; }
+          case "$GITHUB_REF" in
+            refs/heads/main | "refs/tags/v$version") ;;
+            *) echo "$GITHUB_REF is neither main nor the tag v$version" >&2; exit 1 ;;
+          esac
           test -s "docs/releases/$version.md"
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - run: cargo test --locked
@@ -31,4 +36,4 @@ jobs:
           dmg="Enoia-EQ-$VERSION.dmg"
           sum="$(shasum -a 256 "dist/$dmg" | cut -d' ' -f1)"
           { cat "docs/releases/$VERSION.md"; printf '\nSHA-256 of `%s`: `%s`\n' "$dmg" "$sum"; } > notes.md
-          gh release create "$GITHUB_REF_NAME" "dist/$dmg" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Enoia EQ $VERSION" --notes-file notes.md
+          gh release create "v$VERSION" "dist/$dmg" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Enoia EQ $VERSION" --notes-file notes.md
