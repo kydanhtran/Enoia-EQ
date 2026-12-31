@@ -10,7 +10,7 @@ A system-wide equalizer for macOS 14.2 or later, written in Rust. It has three m
 3. The app is not notarized by Apple, so macOS may block it the first time. If you trust this source, open System Settings > Privacy & Security, scroll down to Security and click "Open Anyway".
 
 ## Spatial Audio
-Places a stereo recording in a room: a light headphone crossfeed, early reflections and a room tail, with four spaces and one Amount slider. On speakers it only adds the room. It does not do head tracking or Dolby Atmos, because the app receives the finished stereo mix.
+Places a stereo recording in a room: a light headphone crossfeed, early reflections and a room tail, with four spaces and one Amount slider. A fifth space, Surround, also plays the sides of the mix from six virtual loudspeakers beside, behind and above you, using a model of the head; the centred voice stays where it is. On speakers Spatial Audio only adds the room. It does not do head tracking or Dolby Atmos, because the app receives the finished stereo mix.
 
 ## Presets: import and export
 The menu next to "Save as new" exports one preset or all of yours as text, and imports that text again. It also accepts a parametric EQ in the Equalizer APO format, which is what [AutoEq](https://github.com/jaakkopasanen/AutoEq) offers for many headphones: paste the contents of its `ParametricEQ.txt`. The same menu has Undo and Redo (⌘Z and ⇧⌘Z).

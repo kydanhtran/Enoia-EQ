@@ -12,15 +12,23 @@
 //!    reaching the two ears at different times;
 //! 3. room tail: 16 feedback lines with a Hadamard matrix and separate decay for low and high notes.
 //!
+//! The space "surround" adds a fourth part on headphones: what differs between left and right (never the centred voice)
+//! also plays from six virtual loudspeakers beside, behind and above the listener. The head is a model, not a
+//! measurement: arrival times after Woodworth, head shadow after Brown and Duda (1998), and for behind and above the
+//! frequency bands of Blauert.
+//!
 //! Real-time rules: no allocation, lock, system call or logging in `process`; work per frame is constant; all buffers are
 //! made and touched in `SpatialEngine::new`. Room values are in `ROOMS`; they are changed only together with the
 //! expected figures in the tests.
 
+use crate::dsp::biquad::BiquadCoeffs;
+use crate::models::FilterType;
 use std::f64::consts::PI;
 
 pub use super::BLK;
 
-pub const SPACES: [&str; 4] = ["studio", "livingRoom", "concertHall", "cathedral"];
+pub const SPACES: [&str; 5] = ["studio", "livingRoom", "concertHall", "cathedral", "surround"];
+const SURROUND: usize = 4;
 
 /// Index of a space name; an unknown name gives 0 (Studio).
 pub fn space_index(name: &str) -> usize {
@@ -71,12 +79,64 @@ struct Room {
     high_cut_hz: f64,
 }
 
-const ROOMS: [Room; 4] = [
+const ROOMS: [Room; 5] = [
     Room { size: [4.6, 5.8, 2.7], distance: 2.2, decay: (0.35, 0.20), echoes_db: -3.0, tail_db: -10.0, high_cut_hz: 7000.0 },
     Room { size: [6.2, 8.4, 2.9], distance: 2.8, decay: (0.65, 0.30), echoes_db: -3.0, tail_db: -8.0, high_cut_hz: 6500.0 },
     Room { size: [22.0, 34.0, 13.0], distance: 8.0, decay: (2.0, 0.70), echoes_db: -5.5, tail_db: -8.0, high_cut_hz: 6000.0 },
     Room { size: [28.0, 60.0, 22.0], distance: 10.0, decay: (5.0, 1.30), echoes_db: -7.5, tail_db: -8.5, high_cut_hz: 5000.0 },
+    // Surround: a small, quiet cinema, so that the virtual loudspeakers carry the effect
+    Room { size: [9.0, 13.0, 4.5], distance: 3.2, decay: (0.45, 0.28), echoes_db: -8.0, tail_db: -14.0, high_cut_hz: 6500.0 },
 ];
+
+/// Virtual loudspeakers of "surround": the left one of each pair; the right one is its mirror image.
+struct Speaker {
+    /// Degrees from straight ahead towards the left, and up.
+    azimuth: f64,
+    elevation: f64,
+    /// Delay behind the direct sound in milliseconds, left and right. The two differ and the sound in front comes first,
+    /// so the music stays in front and the pair does not cancel.
+    delay_ms: [f64; 2],
+    gain_db: f64,
+    /// Two filter stages (frequency, gain in dB, width in octaves; the second one of the rear pair is a shelf).
+    colour: [(FilterType, f64, f64, f64); 2],
+}
+
+const PAIRS: usize = 3;
+const VOICES: usize = PAIRS * 2;
+const PATHS: usize = VOICES * 2;
+const SPEAKERS: [Speaker; PAIRS] = [
+    Speaker {
+        azimuth: 100.0, elevation: 0.0, delay_ms: [11.0, 12.7], gain_db: 0.0,
+        colour: [(FilterType::Peaking, 1000.0, 0.0, 1.0), (FilterType::Peaking, 1000.0, 0.0, 1.0)],
+    },
+    Speaker {
+        azimuth: 145.0, elevation: 0.0, delay_ms: [17.3, 19.1], gain_db: -2.0,
+        colour: [(FilterType::Peaking, 1000.0, 3.0, 1.2), (FilterType::HighShelf, 5000.0, -6.0, 1.0)],
+    },
+    Speaker {
+        azimuth: 50.0, elevation: 50.0, delay_ms: [7.9, 9.2], gain_db: -4.0,
+        colour: [(FilterType::Peaking, 8000.0, 6.0, 1.0), (FilterType::LowShelf, 500.0, -6.0, 1.0)],
+    },
+];
+const SURROUND_LEVEL: f64 = 0.5;
+const SURROUND_ENERGY_WEIGHT: f64 = 0.24;
+const SURROUND_HIGHPASS_HZ: f64 = 150.0;
+const VOICE_RING: usize = 8192;
+const SPREAD_RING: usize = 2048;
+
+/// How one ear hears a virtual loudspeaker: arrival time in seconds (0 = the earliest possible) and the one-pole
+/// one-zero head shadow `(b0, b1, a1)`. `ear` is 0 for the left ear.
+fn ear_path(azimuth: f64, elevation: f64, ear: usize, sr: f64) -> (f64, [f32; 3]) {
+    let towards_left = elevation.to_radians().cos() * azimuth.to_radians().sin();
+    let cos = if ear == 0 { towards_left } else { -towards_left };
+    let angle = cos.clamp(-1.0, 1.0).acos(); // between the loudspeaker and the axis of this ear
+    let time = HEAD_RADIUS / SPEED_OF_SOUND * if angle < PI / 2.0 { 1.0 - cos } else { 1.0 + angle - PI / 2.0 };
+    // Bass gain 1; treble gain from 2 (facing the ear) to 0.1 (150 degrees away)
+    let alpha = 1.05 + 0.95 * (angle.to_degrees() * 180.0 / 150.0).to_radians().cos();
+    let (beta, k) = (2.0 * SPEED_OF_SOUND / HEAD_RADIUS, 2.0 * sr);
+    let a0 = beta + k;
+    (time, [((beta + alpha * k) / a0) as f32, ((beta - alpha * k) / a0) as f32, ((beta - k) / a0) as f32])
+}
 
 /// Signs that spread the two feeds (mid, side) over the 16 lines.
 const FEED_MID: [f32; LINES] = [1., -1., -1., 1., 1., 1., -1., 1., -1., -1., 1., -1., 1., 1., 1., -1.];
@@ -125,6 +185,16 @@ pub struct SpatialParams {
     echo_level: f32,
     likeness_pole: f32,
     likeness_on: bool,
+    /// Virtual loudspeakers. Voice `2 * pair + side`, path `voice * 2 + ear`.
+    surround: bool,
+    surround_highpass: f32,
+    spread_len: [usize; 2],
+    /// `[stage][b0, b1, b2, a1, a2][voice]`
+    voice_colour: [[[f32; VOICES]; 5]; 2],
+    path_delay: [usize; PATHS],
+    /// `[b0, b1, a1][path]`
+    path_filter: [[f32; PATHS]; 3],
+    path_gain: [f32; PATHS],
     ring: usize,
     echo_ring: usize,
     /// Step per sample of a 50 ms ramp.
@@ -239,6 +309,13 @@ pub fn compile(on: bool, headphones: bool, space: usize, amount: f64, sr: f64) -
         echo_level: 0.0,
         likeness_pole: pole(360.0) as f32,
         likeness_on: hp,
+        surround: hp && space == SURROUND,
+        surround_highpass: pole(SURROUND_HIGHPASS_HZ) as f32,
+        spread_len: [next_prime((0.0031 * sr) as usize), next_prime((0.0043 * sr) as usize)],
+        voice_colour: [[[0.0; VOICES]; 5]; 2],
+        path_delay: [0; PATHS],
+        path_filter: [[0.0; PATHS]; 3],
+        path_gain: [0.0; PATHS],
         ring: 0,
         echo_ring: 0,
         ramp: 1.0 / (0.05 * sr),
@@ -298,10 +375,37 @@ pub fn compile(on: bool, headphones: bool, space: usize, amount: f64, sr: f64) -
     p.ring = (longest_line + BLK).next_power_of_two().min(LINE_RING);
     p.echo_ring = (longest_echo + BLK).next_power_of_two().min(ECHO_RING);
 
+    if p.surround {
+        for (pair, s) in SPEAKERS.iter().enumerate() {
+            for side in 0..2 {
+                let voice = pair * 2 + side;
+                for (stage, (kind, f, db, width)) in s.colour.iter().enumerate() {
+                    let b = BiquadCoeffs::design(*kind, *f, *db, *width, sr);
+                    for (c, v) in [b.b0, b.b1, b.b2, b.a1, b.a2].into_iter().enumerate() {
+                        p.voice_colour[stage][c][voice] = v as f32;
+                    }
+                }
+                for ear in 0..2 {
+                    let azimuth = if side == 0 { s.azimuth } else { -s.azimuth };
+                    let (time, filter) = ear_path(azimuth, s.elevation, ear, sr);
+                    let path = voice * 2 + ear;
+                    p.path_delay[path] = (((s.delay_ms[side] / 1000.0 + time) * sr).round() as usize).min(VOICE_RING - BLK);
+                    for (c, v) in filter.into_iter().enumerate() {
+                        p.path_filter[c][path] = v;
+                    }
+                    // the right loudspeakers play R - L
+                    let sign = if side == 0 { 1.0 } else { -1.0 };
+                    p.path_gain[path] = (sign * SURROUND_LEVEL * 10f64.powf(s.gain_db / 20.0)) as f32;
+                }
+            }
+        }
+    }
+
     // Amount and loudness: each 10 points are 1.6 dB of room; the gain keeps the total level.
     let level = 10f64.powf((amount - 50.0) * 0.16 / 20.0) * (amount / 10.0).min(1.0);
     p.level = level as f32;
-    let room_energy = level * level * (ECHO_ENERGY_WEIGHT * 10f64.powf(room.echoes_db / 10.0) + TAIL_ENERGY_WEIGHT * 10f64.powf(room.tail_db / 10.0));
+    let room_energy = level * level * (ECHO_ENERGY_WEIGHT * 10f64.powf(room.echoes_db / 10.0) + TAIL_ENERGY_WEIGHT * 10f64.powf(room.tail_db / 10.0)
+        + if p.surround { SURROUND_ENERGY_WEIGHT } else { 0.0 });
     p.gain = 1.0 / (1.0 + room_energy).sqrt();
     p
 }
@@ -353,6 +457,124 @@ fn zeroed(len: usize) -> Vec<f32> {
     v
 }
 
+/// Buffers and filter states of the virtual loudspeakers.
+struct Surround {
+    /// Two all-pass rings, one per side: the sides must not be mirror images of each other.
+    spread: Vec<f32>,
+    /// One ring per voice.
+    voices: Vec<f32>,
+    pos: usize,
+    high: f32,
+    high_prev: f32,
+    colour: [[[f32; VOICES]; 2]; 2],
+    path_x: [f32; PATHS],
+    path_y: [f32; PATHS],
+}
+
+impl Surround {
+    fn new() -> Self {
+        Self {
+            spread: zeroed(2 * SPREAD_RING),
+            voices: zeroed(VOICES * VOICE_RING),
+            pos: 0,
+            high: 0.0,
+            high_prev: 0.0,
+            colour: [[[0.0; VOICES]; 2]; 2],
+            path_x: [0.0; PATHS],
+            path_y: [0.0; PATHS],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.spread.fill(0.0);
+        self.voices.fill(0.0);
+        self.pos = 0;
+        self.high = 0.0;
+        self.high_prev = 0.0;
+        self.colour = [[[0.0; VOICES]; 2]; 2];
+        self.path_x = [0.0; PATHS];
+        self.path_y = [0.0; PATHS];
+    }
+
+    #[cfg(test)]
+    fn subnormals(&self) -> usize {
+        let states = self.colour.iter().flatten().flatten().chain(&self.path_x).chain(&self.path_y);
+        self.spread.iter().chain(&self.voices).chain(states).chain([&self.high, &self.high_prev]).filter(|v| v.is_subnormal()).count()
+    }
+
+    /// Adds the loudspeakers to the room signal. `side` is half the difference of left and right, already faded in.
+    fn add(&mut self, q: &SpatialParams, side: &[f32], room_l: &mut [f32], room_r: &mut [f32]) {
+        const RING: usize = VOICE_RING - 1;
+        let n = side.len();
+        let flush = |v: f32| if v.abs() < FLUSH { 0.0 } else { v };
+        // The filters run over all voices (then all paths) at once, one frame at a time, so that they fill vector lanes.
+        // As in the rest of the engine, states below FLUSH are cleared once per block.
+        let mut voices = [[0f32; VOICES]; BLK];
+        let (mut high, mut prev) = (self.high, self.high_prev);
+        let mut colour = self.colour;
+        for i in 0..n {
+            high = q.surround_highpass * (high + side[i] - prev);
+            prev = side[i];
+            let mut x = [0f32; VOICES];
+            for c in 0..2 {
+                let ring = &mut self.spread[c * SPREAD_RING..(c + 1) * SPREAD_RING];
+                let z = ring[(self.pos + i + SPREAD_RING - q.spread_len[c]) & (SPREAD_RING - 1)];
+                let v = flush(high + 0.5 * z);
+                ring[(self.pos + i) & (SPREAD_RING - 1)] = v;
+                for pair in 0..PAIRS {
+                    x[pair * 2 + c] = z - 0.5 * v;
+                }
+            }
+            for (z, [b0, b1, b2, a1, a2]) in colour.iter_mut().zip(&q.voice_colour) {
+                for k in 0..VOICES {
+                    let y = b0[k] * x[k] + z[0][k];
+                    z[0][k] = b1[k] * x[k] - a1[k] * y + z[1][k];
+                    z[1][k] = b2[k] * x[k] - a2[k] * y;
+                    x[k] = y;
+                }
+            }
+            voices[i] = x;
+        }
+        self.high = flush(high);
+        self.high_prev = prev;
+        colour.iter_mut().flatten().flatten().for_each(|v| *v = flush(*v));
+        self.colour = colour;
+
+        let mut heard = [[0f32; PATHS]; BLK];
+        for k in 0..VOICES {
+            let ring = &mut self.voices[k * VOICE_RING..(k + 1) * VOICE_RING];
+            for i in 0..n {
+                ring[(self.pos + i) & RING] = flush(voices[i][k]);
+            }
+            for path in [k * 2, k * 2 + 1] {
+                let start = self.pos + VOICE_RING - q.path_delay[path];
+                for i in 0..n {
+                    heard[i][path] = ring[(start + i) & RING];
+                }
+            }
+        }
+        let [b0, b1, a1] = &q.path_filter;
+        let (mut px, mut py) = (self.path_x, self.path_y);
+        for i in 0..n {
+            let v = &heard[i];
+            for k in 0..PATHS {
+                py[k] = b0[k] * v[k] + b1[k] * px[k] - a1[k] * py[k];
+            }
+            px = *v;
+            let mut out = [0f32; 2];
+            for k in 0..VOICES {
+                out[0] += q.path_gain[k * 2] * py[k * 2];
+                out[1] += q.path_gain[k * 2 + 1] * py[k * 2 + 1];
+            }
+            room_l[i] += out[0];
+            room_r[i] += out[1];
+        }
+        self.path_x = px;
+        self.path_y = py.map(flush);
+        self.pos = (self.pos + n) & RING;
+    }
+}
+
 pub struct SpatialEngine {
     /// The room that is loaded (not necessarily the one being asked for).
     run: SpatialParams,
@@ -382,6 +604,7 @@ pub struct SpatialEngine {
     tone_prev: [f32; 2],
     likeness_low: [f32; 2],
     likeness_prev: f32,
+    surround: Surround,
     quiet_samples: usize,
     asleep: bool,
     /// The room has run since it was last cleared: its rings may hold a tail.
@@ -416,6 +639,7 @@ impl SpatialEngine {
             tone_prev: [0.0; 2],
             likeness_low: [0.0; 2],
             likeness_prev: 0.0,
+            surround: Surround::new(),
             quiet_samples: 0,
             asleep: true,
             dirty: false,
@@ -446,6 +670,9 @@ impl SpatialEngine {
         self.tone_prev = [0.0; 2];
         self.likeness_low = [0.0; 2];
         self.likeness_prev = 0.0;
+        if self.run.surround {
+            self.surround.clear();
+        }
         self.quiet_samples = 0;
         self.send = 0.0;
         self.dirty = false;
@@ -489,6 +716,7 @@ impl SpatialEngine {
         f32s + self.cross_ring.iter().filter(|v| v.is_subnormal()).count()
             + self.cross_low.is_subnormal() as usize
             + self.likeness_prev.is_subnormal() as usize
+            + self.surround.subnormals()
     }
 
     /// Processes any number of frames, in chunks of `BLK`. When off and settled, returns at once: bit-exact.
@@ -773,6 +1001,13 @@ impl SpatialEngine {
             };
             room_l[i] = q.echo_level * (near[0][i] + far[0][i]) + out_scale * (u + v);
             room_r[i] = q.echo_level * (near[1][i] + far[1][i]) + out_scale * (u - v);
+        }
+        if q.surround {
+            let mut faded = [0f32; BLK];
+            for i in 0..n {
+                faded[i] = side[i] * fade[i];
+            }
+            self.surround.add(q, &faded[..n], room_l, room_r);
         }
         let flush = |v: &mut f32| {
             if v.abs() < FLUSH {
@@ -1091,7 +1326,7 @@ mod tests {
 
     #[test]
     fn silence_in_gives_exact_silence_for_every_space_and_device() {
-        for space in 0..4 {
+        for space in 0..SPACES.len() {
             for headphones in [true, false] {
                 let p = compile(true, headphones, space, 100.0, SR);
                 let mut e = SpatialEngine::new();
@@ -1120,7 +1355,7 @@ mod tests {
 
     #[test]
     fn no_delay_first_sample_is_the_input_times_the_gain() {
-        for space in 0..4 {
+        for space in 0..SPACES.len() {
             let p = hp(space, 50.0, SR);
             let (l, r) = impulse(&p, 0.05, 1.0, 1.0);
             assert!((l[0] - p.gain).abs() < 1e-9 && (r[0] - p.gain).abs() < 1e-9, "space {space}: {} {}", l[0], p.gain);
@@ -1175,7 +1410,7 @@ mod tests {
     fn loudness_on_against_off() {
         let n = 48000 * 6;
         let (m, s) = (pink(n, 7), pink(n, 99));
-        for space in 0..4 {
+        for space in 0..SPACES.len() {
             for amount in [25.0, 50.0, 75.0, 100.0] {
                 let mut e = SpatialEngine::new();
                 let mut l: Vec<f64> = (0..n).map(|k| m[k] + 0.5 * s[k]).collect();
@@ -1192,9 +1427,9 @@ mod tests {
 
     #[test]
     fn decay_time_at_1_khz_at_three_sample_rates() {
-        let want = [0.31, 0.62, 1.92, 4.69];
+        let want = [0.31, 0.62, 1.92, 4.69, 0.40];
         for sr in [44100.0, 48000.0, 96000.0] {
-            for space in 0..4 {
+            for space in 0..SPACES.len() {
                 let p = hp(space, 50.0, sr);
                 let (l, _) = impulse(&p, (ROOMS[space].decay.0 * 1.8).max(1.0), 1.0, 1.0);
                 let t = decay_time(&bandpass(&l[1..], 1000.0, sr), sr);
@@ -1257,7 +1492,7 @@ mod tests {
 
     #[test]
     fn full_scale_noise_stays_finite_and_bounded() {
-        for space in 0..4 {
+        for space in 0..SPACES.len() {
             let mut e = SpatialEngine::new();
             let mut rng = Noise(11 + space as u64);
             let (mut l, mut r): (Vec<f64>, Vec<f64>) = ((0..48000 * 3).map(|_| rng.next()).collect(), (0..48000 * 3).map(|_| rng.next()).collect());
@@ -1270,7 +1505,7 @@ mod tests {
     #[test]
     fn every_sample_rate_is_finite_and_inside_the_rings() {
         for sr in [8000.0, 16000.0, 44100.0, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0] {
-            for space in 0..4 {
+            for space in 0..SPACES.len() {
                 for headphones in [true, false] {
                     let p = compile(true, headphones, space, 100.0, sr);
                     let ok = |d: u16, ring: usize| (BLK + 1..=ring).contains(&(d as usize));
@@ -1417,5 +1652,39 @@ mod tests {
         assert_eq!(subnormals, 0, "subnormal numbers in the tail");
         assert_eq!(spent, 0, "allocations in process or reset");
         assert!(e.is_asleep() && blocks > 0);
+    }
+
+    // ---------------------------------------------------------------- virtual loudspeakers
+
+    #[test]
+    fn a_loudspeaker_reaches_the_near_ear_first_and_louder() {
+        let treble = |f: [f32; 3]| 20.0 * ((f[0] - f[1]) / (1.0 - f[2])).abs().log10(); // at half the sample rate
+        let bass = |f: [f32; 3]| (f[0] + f[1]) / (1.0 + f[2]);
+        let (near, near_f) = ear_path(90.0, 0.0, 0, SR);
+        let (far, far_f) = ear_path(90.0, 0.0, 1, SR);
+        assert!((0.0006..0.0007).contains(&(far - near)), "time between the ears {}", far - near);
+        assert!(treble(near_f) - treble(far_f) > 12.0, "{} / {}", treble(near_f), treble(far_f));
+        assert!((bass(near_f) - 1.0).abs() < 1e-3 && (bass(far_f) - 1.0).abs() < 1e-3);
+        assert_eq!(ear_path(-90.0, 0.0, 1, SR), (near, near_f), "the right side is the mirror image");
+        let (up_l, up_r) = (ear_path(50.0, 80.0, 0, SR).0, ear_path(50.0, 80.0, 1, SR).0);
+        assert!((up_r - up_l).abs() < 0.0002, "almost overhead both ears hear it at about the same time");
+    }
+
+    #[test]
+    fn surround_leaves_a_centred_voice_alone_and_spreads_the_sides() {
+        let with = hp(SURROUND, 50.0, SR);
+        let without = SpatialParams { surround: false, ..with };
+        assert!(with.surround && !compile(true, false, SURROUND, 50.0, SR).surround && !hp(0, 50.0, SR).surround);
+        let (a, b) = (impulse(&with, 0.2, 1.0, 1.0), impulse(&without, 0.2, 1.0, 1.0));
+        assert!(a == b, "the loudspeakers play a centred voice");
+        let (a, b) = (impulse(&with, 0.2, 1.0, -1.0), impulse(&without, 0.2, 1.0, -1.0));
+        let diff = |x: &[f64], y: &[f64]| x.iter().zip(y).map(|(p, q)| p - q).collect::<Vec<_>>();
+        for (ear, d) in [diff(&a.0, &b.0), diff(&a.1, &b.1)].iter().enumerate() {
+            let first = d.iter().position(|v| v.abs() > 1e-6).unwrap() as f64 / SR;
+            let energy = |x: &[f64]| x.iter().map(|v| v * v).sum::<f64>();
+            let ends = energy(&d[(0.06 * SR) as usize..]) / energy(d);
+            assert!((0.007..0.012).contains(&first), "ear {ear}: first arrival {first}");
+            assert!(ends < 0.001, "ear {ear}: {ends} of the energy after 60 ms");
+        }
     }
 }

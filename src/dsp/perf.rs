@@ -326,7 +326,7 @@ fn perf_c_spatial_alone() {
     let mut b = EngineBench::new();
     let copy = b.copying(false);
     let mut worst = 0.0f64;
-    for space in 0..4 {
+    for space in 0..super::spatial::SPACES.len() {
         for headphones in [true, false] {
             let p = compile(true, headphones, space, 100.0, SR);
             let ms = (b.measure(&p, false) - copy).max(0.0);

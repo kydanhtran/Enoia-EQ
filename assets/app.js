@@ -1774,7 +1774,7 @@
   }
   const login = { status: null, external: false, busy: false }; // macOS's answer, never stored; null until asked
   // Spatial Audio: the three values always travel together. A state without these keys means off, Studio, 50.
-  const SPACES = [["studio", "Studio"], ["livingRoom", "Living Room"], ["concertHall", "Concert Hall"], ["cathedral", "Cathedral"]];
+  const SPACES = [["studio", "Studio"], ["livingRoom", "Living Room"], ["concertHall", "Concert Hall"], ["cathedral", "Cathedral"], ["surround", "Surround"]];
   const spatialOn = (s) => s.spatialEnabled === true;
   const spatialSpace = (s) => (SPACES.some(([id]) => id === s.spatialSpace) ? s.spatialSpace : "studio");
   const spatialAmount = (s) => (Number.isFinite(s.spatialAmount) ? clamp(s.spatialAmount, 0, 100) : 50);
@@ -1945,7 +1945,7 @@
       `</div>` +
       `<div data-page="spatial" hidden><div class="g">` +
       `<div class="orow">${lab("o-sp", "Spatial Audio", "Places the music in a room in front of you. Best with headphones; on speakers it only adds the room.")}${sw("spatial", "o-sp", "o-sp-d")}</div>` +
-      `<div class="orow">${lab("o-space", "Space")}<button type="button" class="menu-btn" id="spaceBtn" aria-haspopup="menu" aria-expanded="false" aria-labelledby="o-space spaceTxt"><span class="txt" id="spaceTxt"></span>${icon("i-chev", "s chev")}</button></div>` +
+      `<div class="orow">${lab("o-space", "Space", "Surround adds virtual speakers beside, behind and above you. They need headphones; on speakers you only hear the room.")}<button type="button" class="menu-btn" id="spaceBtn" aria-haspopup="menu" aria-expanded="false" aria-labelledby="o-space spaceTxt"><span class="txt" id="spaceTxt"></span>${icon("i-chev", "s chev")}</button></div>` +
       `<div class="orow">${lab("o-amt", "Amount", "How much of the room you hear. Double-click for the default.")}<div id="spAmt"></div><output class="num" id="spAmtVal" for="spAmt"></output></div>` +
       `</div></div>` +
       `<div data-page="app" hidden>` +
