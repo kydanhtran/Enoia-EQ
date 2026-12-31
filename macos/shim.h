@@ -19,6 +19,7 @@ enum {
     ENOIA_HAL_OVERLOAD = 6,
     ENOIA_HAL_WILL_SLEEP = 7,
     ENOIA_HAL_DID_WAKE = 8,
+    ENOIA_HAL_VOLUME_CHANGED = 9,
 };
 
 // C -> Rust callbacks
@@ -75,6 +76,8 @@ int32_t enoia_audio_start_session(
     uint32_t *out_target_device_id
 );
 void enoia_audio_stop_session(void);
+// Quitting, main thread: ends the session and refuses new ones. Waits at most 2 s for a start or stop in progress.
+void enoia_audio_shutdown(void);
 void enoia_free_cstr(char *ptr);
 void enoia_open_audio_capture_settings(void);
 

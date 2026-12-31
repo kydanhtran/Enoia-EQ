@@ -2,7 +2,7 @@ use crate::audio::{
     any_other_process_active, get_default_output_uid, list_output_devices, set_default_output_uid,
     start_tap_session, stop_tap_session, HAL_DEFAULT_OUTPUT_CHANGED, HAL_DEVICES_CHANGED,
     HAL_DEVICE_DIED, HAL_DID_WAKE, HAL_OVERLOAD, HAL_SAMPLE_RATE_CHANGED, HAL_STREAMS_CHANGED,
-    HAL_WILL_SLEEP,
+    HAL_VOLUME_CHANGED, HAL_WILL_SLEEP,
 };
 use crate::dsp::DspEngine;
 use crate::models::{AppState, ConnectionStatus, DeviceInfo, DevicePolicy, DeviceTransport};
@@ -71,6 +71,9 @@ struct ActiveSession {
     last_cb_count: u64,
     last_cb_check: Instant,
     silent_checks: u32,
+    last_tap_count: u64,
+    /// Health checks in a row in which another app played and the tap delivered nothing.
+    tap_stalled_checks: u32,
 }
 
 pub struct ConnectionSupervisor;
@@ -100,6 +103,13 @@ const ERROR_RETRY_DELAY: Duration = Duration::from_secs(10);
 #[cfg(test)]
 const ERROR_RETRY_DELAY: Duration = Duration::from_secs(2);
 
+/// How long a device chosen in the app is used although macOS still reports the old default output.
+const SWITCH_GRACE: Duration = Duration::from_secs(2);
+/// Quiet time after the last volume event before the new level is read.
+const VOLUME_SETTLE: Duration = Duration::from_millis(200);
+/// Restarts in a row for a silent tap; the count starts again once the tap delivers.
+const MAX_TAP_RESTARTS: u32 = 3;
+
 #[cfg(test)]
 thread_local! {
     static LOOP_ITERATIONS: std::cell::Cell<usize> = std::cell::Cell::new(0);
@@ -122,6 +132,10 @@ impl DeviceWorld {
             .collect();
         devices.sort();
         Self { devices, default_uid }
+    }
+
+    fn has_device(&self, uid: Option<&str>) -> bool {
+        uid.is_some_and(|u| self.devices.iter().any(|(d, _)| d == u))
     }
 }
 
@@ -185,6 +199,19 @@ fn ensure_device_policies(state: &mut AppState, devices: &[DeviceInfo]) -> bool 
     changed
 }
 
+/// Boost (digital gain above 1) belongs to a hardware volume at its maximum: the volume slider goes on from 100 % to
+/// 150 %. Once the hardware volume is lower the boost ends, or it would stay on unseen. True if it was removed.
+fn drop_stale_boost(state: &mut AppState, dev: &DeviceInfo) -> bool {
+    let below_max = dev.hardware_volume.is_some_and(|v| v < 0.99);
+    match state.device_policies.get_mut(&dev.uid) {
+        Some(p) if below_max && p.digital_gain > 1.0 => {
+            p.digital_gain = 1.0;
+            true
+        }
+        _ => false,
+    }
+}
+
 fn run_supervisor_loop(
     state: Arc<RwLock<AppState>>,
     dsp: Arc<DspEngine>,
@@ -216,7 +243,14 @@ fn run_supervisor_loop_with_interval(
     let backoff_ms = [150u64, 300, 600, 1200, 2000, 2000];
     let mut active: Option<ActiveSession> = None;
     let mut pending_connect_at: Option<Instant> = Some(Instant::now());
-    let mut user_selected_uid: Option<String> = None;
+    // Device chosen in the app. It stays valid over reconnects, sleep and EQ off/on, until another device becomes the
+    // default output while this one is still there.
+    let mut user_choice: Option<String> = None;
+    let mut switch_until: Option<Instant> = None;
+    // Device whose linked preset was applied. Cleared when it goes away, so reconnects keep the user's edits.
+    let mut preset_applied_for: Option<String> = None;
+    let mut volume_check_at: Option<Instant> = None;
+    let mut tap_restarts: u32 = 0;
     let mut sleeping = false;
     let mut bt_hfp_waited = false;
     let mut retry_attempt: u32 = 0;
@@ -225,6 +259,9 @@ fn run_supervisor_loop_with_interval(
     let mut cached_devices: Vec<DeviceInfo> = backend.list_devices();
     let mut seen = DeviceWorld::capture(&cached_devices, backend.get_default_uid());
     let mut suppress_hal_until = Instant::now();
+    // Events that arrive while suppressed are not lost: the hardware is looked at once when that time is over.
+    let mut recheck_at: Option<Instant> = None;
+    let mut default_before_switch = String::new();
 
     loop {
         #[cfg(test)]
@@ -249,6 +286,10 @@ fn run_supervisor_loop_with_interval(
             }
         }
 
+        for t in [recheck_at, volume_check_at].into_iter().flatten().filter(|_| !sleeping) {
+            next_wake = next_wake.min(t);
+        }
+
         let timeout = next_wake.saturating_duration_since(now);
         match rx.recv_timeout(timeout) {
             Ok(msg) => match msg {
@@ -260,6 +301,8 @@ fn run_supervisor_loop_with_interval(
                     if kind == HAL_WILL_SLEEP {
                         sleeping = true;
                         pending_connect_at = None;
+                        recheck_at = None;
+                        volume_check_at = None;
                         if active.is_some() {
                             backend.stop_session();
                             active = None;
@@ -282,6 +325,12 @@ fn run_supervisor_loop_with_interval(
                         continue;
                     }
                     if sleeping {
+                        continue;
+                    }
+                    if kind == HAL_VOLUME_CHANGED {
+                        if active.as_ref().is_some_and(|a| a.device_id == device_id) {
+                            volume_check_at = Some(Instant::now() + VOLUME_SETTLE);
+                        }
                         continue;
                     }
                     if Instant::now() < suppress_hal_until
@@ -311,6 +360,9 @@ fn run_supervisor_loop_with_interval(
                         if world == seen {
                             hardware_changed = false;
                         } else {
+                            if !world.has_device(preset_applied_for.as_deref()) {
+                                preset_applied_for = None;
+                            }
                             seen = world;
                             cached_devices = devs;
                         }
@@ -328,13 +380,16 @@ fn run_supervisor_loop_with_interval(
                     }
                 }
                 SupervisorMsg::UserSelectDevice { uid } => {
-                    user_selected_uid = Some(uid.clone());
                     if active.is_some() {
                         backend.stop_session();
                         active = None;
                     }
                     suppress_hal_until = Instant::now() + Duration::from_millis(350);
-                    let _ = backend.set_default_uid(&uid);
+                    recheck_at = Some(suppress_hal_until);
+                    default_before_switch = backend.get_default_uid();
+                    // macOS may report the old default for a while after a successful change
+                    switch_until = backend.set_default_uid(&uid).ok().map(|_| Instant::now() + SWITCH_GRACE);
+                    user_choice = Some(uid);
                     bt_hfp_waited = false;
                     retry_attempt = 0;
                     pending_connect_at = Some(Instant::now() + Duration::from_millis(120));
@@ -386,6 +441,52 @@ fn run_supervisor_loop_with_interval(
 
         let now = Instant::now();
 
+        // 0a. The time in which events were ignored is over: look at the hardware once
+        if !sleeping && recheck_at.is_some_and(|t| now >= t) {
+            recheck_at = None;
+            let devs = backend.list_devices();
+            let world = DeviceWorld::capture(&devs, backend.get_default_uid());
+            let default_of = |l: &[DeviceInfo]| l.iter().find(|d| d.is_default).map(|d| d.uid.clone());
+            let default_moved = default_of(&devs) != default_of(&cached_devices);
+            // Our own change of the default has not arrived (yet): keep the session, a later event reports it.
+            let not_switched_yet = world.devices == seen.devices && world.default_uid == default_before_switch;
+            let changed = world != seen && !not_switched_yet;
+            if !world.has_device(preset_applied_for.as_deref()) {
+                preset_applied_for = None;
+            }
+            seen = world;
+            cached_devices = devs;
+            if changed {
+                if active.is_some() {
+                    backend.stop_session();
+                    active = None;
+                }
+                bt_hfp_waited = false;
+                retry_attempt = 0;
+                pending_connect_at = Some(now + Duration::from_millis(200));
+            } else if default_moved {
+                notifier.on_status_and_devices(&last_status, &cached_devices, false);
+            }
+        }
+
+        // 0b. The volume was changed (volume keys, Control Center, our own slider)
+        if !sleeping && volume_check_at.is_some_and(|t| now >= t) {
+            volume_check_at = None;
+            if let Some(ref act) = active {
+                cached_devices = backend.list_devices();
+                let mut boost_ended = false;
+                if let Some(dev) = cached_devices.iter().find(|d| d.uid == act.device_uid) {
+                    let mut st = state.write();
+                    boost_ended = drop_stale_boost(&mut st, dev);
+                    if boost_ended {
+                        dsp.compile_and_publish(&st, act.sample_rate, 1.0, act.headphones, false);
+                        let _ = save_state(&st);
+                    }
+                }
+                notifier.on_status_and_devices(&last_status, &cached_devices, boost_ended);
+            }
+        }
+
         // 1. Check pending connect debounce deadline
         if let Some(deadline) = pending_connect_at {
             if now >= deadline && !sleeping {
@@ -416,6 +517,9 @@ fn run_supervisor_loop_with_interval(
 
                 let raw_default_uid = backend.get_default_uid();
                 seen = DeviceWorld::capture(&devices, raw_default_uid.clone());
+                if !seen.has_device(preset_applied_for.as_deref()) {
+                    preset_applied_for = None;
+                }
 
                 let alive_devices: Vec<DeviceInfo> =
                     devices.iter().filter(|d| d.is_alive).cloned().collect();
@@ -431,12 +535,22 @@ fn run_supervisor_loop_with_interval(
                     .find(|d| d.uid == raw_default_uid)
                     .cloned();
 
-                // Guard: if default is empty/excluded (a virtual device that is left out of the list) or auto_select==false without explicit user selection
-                let explicit = user_selected_uid.take();
-                let should_override = match (&target, &explicit) {
-                    (None, _) => true,
-                    (Some(dev), Some(ex_uid)) if &dev.uid == ex_uid => false,
-                    (Some(dev), _) => {
+                // Guard: if default is empty/excluded (a virtual device that is left out of the list) or auto_select==false and the device was not chosen in the app
+                let mut chosen = false;
+                if let Some(dev) = user_choice.as_ref().and_then(|u| alive_devices.iter().find(|d| &d.uid == u)) {
+                    if dev.uid == raw_default_uid || switch_until.is_some_and(|t| now < t) {
+                        chosen = true;
+                        seen.default_uid = dev.uid.clone();
+                        target = Some(dev.clone());
+                    } else {
+                        // Another device was made the default elsewhere: the choice made here is over
+                        user_choice = None;
+                    }
+                }
+                let should_override = match &target {
+                    None => true,
+                    Some(_) if chosen => false,
+                    Some(dev) => {
                         let st = state.read();
                         let auto = st
                             .device_policies
@@ -452,12 +566,16 @@ fn run_supervisor_loop_with_interval(
                     if let Some(pref) = pick_preferred_device(&alive_devices, &st.device_policies) {
                         if target.as_ref().map(|t| t.uid.as_str()) != Some(pref.uid.as_str()) {
                             suppress_hal_until = Instant::now() + Duration::from_millis(450);
-                            let _ = backend.set_default_uid(&pref.uid);
+                            recheck_at = Some(suppress_hal_until);
+                            default_before_switch = raw_default_uid.clone();
+                            let switched = backend.set_default_uid(&pref.uid).is_ok();
                             target = Some(pref.clone());
                             devices = backend.list_devices();
                             cached_devices = devices.clone();
-                            // The set may have failed; record the default as it really is.
-                            seen = DeviceWorld::capture(&devices, backend.get_default_uid());
+                            // The set may have failed; record the default as it really is. After a success macOS may
+                            // still report the old one, and the event for the new one must not reconnect.
+                            let default_uid = if switched { pref.uid.clone() } else { backend.get_default_uid() };
+                            seen = DeviceWorld::capture(&devices, default_uid);
                         }
                     }
                 }
@@ -487,10 +605,18 @@ fn run_supervisor_loop_with_interval(
                 let mut preset_switched = false;
                 {
                     let mut st = state.write();
+                    if drop_stale_boost(&mut st, &target_dev) {
+                        preset_switched = true;
+                        let _ = save_state(&st);
+                    }
+                    // Only when the device has just been connected or changed: a reconnect must not undo the user's edits
+                    let newly_connected = preset_applied_for.as_deref() != Some(target_dev.uid.as_str());
+                    preset_applied_for = Some(target_dev.uid.clone());
                     if let Some(linked_pid) = st
                         .device_policies
                         .get(&target_dev.uid)
                         .and_then(|p| p.linked_preset_id.clone())
+                        .filter(|_| newly_connected)
                     {
                         if apply_preset_to_working(&mut st, &linked_pid) {
                             preset_switched = true;
@@ -532,6 +658,8 @@ fn run_supervisor_loop_with_interval(
                             last_cb_count: start_cb,
                             last_cb_check: Instant::now(),
                             silent_checks: 0,
+                            last_tap_count: dsp.tap_callback_count(),
+                            tap_stalled_checks: 0,
                         });
                         last_status = ConnectionStatus::Connected {
                             device_uid: target_dev.uid,
@@ -648,6 +776,33 @@ fn run_supervisor_loop_with_interval(
                         target_name,
                         attempt: 1,
                         reason: "The audio stream stopped, reconnecting".to_string(),
+                    };
+                    pending_connect_at = Some(Instant::now() + Duration::from_millis(200));
+                    notifier.on_status_and_devices(&last_status, &cached_devices, false);
+                    continue;
+                }
+
+                // The tap can stop while the output goes on. It may also rest while nothing plays, so it counts as
+                // stalled only when another app plays. If it never delivered at all, that is the permission check below.
+                let tap_now = dsp.tap_callback_count();
+                if tap_now != act.last_tap_count {
+                    act.last_tap_count = tap_now;
+                    act.tap_stalled_checks = 0;
+                    tap_restarts = 0;
+                } else if tap_now > 0 && tap_restarts < MAX_TAP_RESTARTS && backend.any_other_process_active() {
+                    act.tap_stalled_checks += 1;
+                } else {
+                    act.tap_stalled_checks = 0;
+                }
+                if act.tap_stalled_checks >= 2 {
+                    let target_name = act.device_name.clone();
+                    backend.stop_session();
+                    active = None;
+                    tap_restarts += 1;
+                    last_status = ConnectionStatus::Reconnecting {
+                        target_name,
+                        attempt: tap_restarts,
+                        reason: "No sound arrives from macOS, reconnecting".to_string(),
                     };
                     pending_connect_at = Some(Instant::now() + Duration::from_millis(200));
                     notifier.on_status_and_devices(&last_status, &cached_devices, false);
@@ -1314,5 +1469,252 @@ mod tests {
         pump.join().unwrap();
         let _ = tx.send(SupervisorMsg::Shutdown);
         handle.join().unwrap();
+    }
+
+    /// Two devices, the second one (HDMI) without auto-select. The default output changes `lag_ms` after it was set.
+    struct SwitchBackend {
+        devices: parking_lot::Mutex<Vec<DeviceInfo>>,
+        default_uid: parking_lot::Mutex<String>,
+        pending: parking_lot::Mutex<Option<(String, Instant)>>,
+        lag_ms: u64,
+        started: parking_lot::Mutex<Vec<String>>,
+        fail_starts: AtomicUsize,
+        others_play: AtomicBool,
+    }
+    impl AudioBackend for SwitchBackend {
+        fn list_devices(&self) -> Vec<DeviceInfo> {
+            self.devices.lock().clone()
+        }
+        fn get_default_uid(&self) -> String {
+            let mut pending = self.pending.lock();
+            if let Some((uid, _)) = pending.take_if(|(_, at)| Instant::now() >= *at) {
+                *self.default_uid.lock() = uid;
+            }
+            self.default_uid.lock().clone()
+        }
+        fn set_default_uid(&self, uid: &str) -> Result<(), i32> {
+            *self.pending.lock() = Some((uid.to_string(), Instant::now() + Duration::from_millis(self.lag_ms)));
+            Ok(())
+        }
+        fn start_session(&self, uid: &str, _dsp: &Arc<DspEngine>) -> Result<(f64, u32), i32> {
+            self.started.lock().push(uid.to_string());
+            if self.fail_starts.load(Ordering::SeqCst) > 0 {
+                self.fail_starts.fetch_sub(1, Ordering::SeqCst);
+                return Err(-1);
+            }
+            Ok((48000.0, 100))
+        }
+        fn stop_session(&self) {}
+        fn any_other_process_active(&self) -> bool {
+            self.others_play.load(Ordering::SeqCst)
+        }
+    }
+
+    struct SwitchRig {
+        backend: Arc<SwitchBackend>,
+        state: Arc<RwLock<AppState>>,
+        tx: Sender<SupervisorMsg>,
+        tap_on: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+        threads: Vec<std::thread::JoinHandle<()>>,
+    }
+    impl SwitchRig {
+        fn start(lag_ms: u64, health: Duration) -> Self {
+            let backend = Arc::new(SwitchBackend {
+                devices: parking_lot::Mutex::new(vec![
+                    mock_device(100, "Speakers", DeviceTransport::BuiltIn),
+                    mock_device(101, "TV", DeviceTransport::Hdmi),
+                ]),
+                default_uid: parking_lot::Mutex::new("Speakers".to_string()),
+                pending: parking_lot::Mutex::new(None),
+                lag_ms,
+                started: parking_lot::Mutex::new(Vec::new()),
+                fail_starts: AtomicUsize::new(0),
+                others_play: AtomicBool::new(false),
+            });
+            let state = Arc::new(RwLock::new(AppState {
+                presets: crate::storage::factory_presets(),
+                ..AppState::default()
+            }));
+            let dsp = Arc::new(DspEngine::new());
+            let (tx, rx) = unbounded();
+            let tap_on = Arc::new(AtomicBool::new(true));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (d, t, s) = (Arc::clone(&dsp), Arc::clone(&tap_on), Arc::clone(&stop));
+            let pump = std::thread::spawn(move || {
+                let input = [0.1f32; 256];
+                let (mut l, mut r) = ([0.0f32; 256], [0.0f32; 256]);
+                while !s.load(Ordering::Relaxed) {
+                    unsafe {
+                        if t.load(Ordering::Relaxed) {
+                            d.push_tap_input(input.as_ptr(), input.as_ptr(), 1, 256, 48000.0);
+                        }
+                        d.render_output_planar(l.as_mut_ptr(), r.as_mut_ptr(), 256, 48000.0);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let (st, b, tx2) = (Arc::clone(&state), backend.clone(), tx.clone());
+            let sup = std::thread::spawn(move || {
+                let log = Arc::new(StatusLog { statuses: parking_lot::Mutex::new(Vec::new()) });
+                run_supervisor_loop_with_interval(st, dsp, rx, tx2, b, log, health);
+            });
+            sleep_ms(200);
+            Self { backend, state, tx, tap_on, stop, threads: vec![pump, sup] }
+        }
+        fn send(&self, msg: SupervisorMsg) {
+            self.tx.send(msg).unwrap();
+        }
+        fn hal(&self, kind: u32, device_id: u32) {
+            self.send(SupervisorMsg::HalEvent { kind, device_id });
+        }
+        fn select(&self, uid: &str) {
+            self.send(SupervisorMsg::UserSelectDevice { uid: uid.to_string() });
+        }
+        fn off_and_on(&self) {
+            for on in [false, true] {
+                self.state.write().enabled = on;
+                self.send(SupervisorMsg::StateUpdated);
+                sleep_ms(100);
+            }
+        }
+        fn started(&self) -> Vec<String> {
+            self.backend.started.lock().clone()
+        }
+        fn finish(self) {
+            self.send(SupervisorMsg::Shutdown);
+            self.stop.store(true, Ordering::Relaxed);
+            for t in self.threads {
+                t.join().unwrap();
+            }
+        }
+    }
+    const HEALTH: Duration = Duration::from_secs(2);
+
+    #[test]
+    fn chosen_device_without_auto_select_survives_sleep_and_off_on() {
+        let r = SwitchRig::start(0, HEALTH);
+        r.select("TV");
+        sleep_ms(500);
+        r.off_and_on();
+        r.hal(HAL_WILL_SLEEP, 0);
+        r.hal(HAL_DID_WAKE, 0);
+        sleep_ms(900);
+        let started = r.started();
+        r.finish();
+        assert_eq!(started, ["Speakers", "TV", "TV", "TV"]);
+    }
+
+    #[test]
+    fn chosen_device_survives_a_failed_start() {
+        let r = SwitchRig::start(0, HEALTH);
+        r.backend.fail_starts.store(1, Ordering::SeqCst);
+        r.select("TV");
+        sleep_ms(600);
+        let started = r.started();
+        r.finish();
+        assert_eq!(started, ["Speakers", "TV", "TV"]);
+    }
+
+    #[test]
+    fn choice_ends_when_another_default_is_set_in_macos() {
+        let r = SwitchRig::start(0, HEALTH);
+        r.select("TV");
+        sleep_ms(2200); // past SWITCH_GRACE
+        *r.backend.default_uid.lock() = "Speakers".to_string();
+        r.hal(HAL_DEFAULT_OUTPUT_CHANGED, 0);
+        sleep_ms(400);
+        // No longer chosen, so the rule for devices without auto-select applies again
+        *r.backend.default_uid.lock() = "TV".to_string();
+        r.hal(HAL_DEFAULT_OUTPUT_CHANGED, 0);
+        sleep_ms(400);
+        let started = r.started();
+        r.finish();
+        assert_eq!(started, ["Speakers", "TV", "Speakers", "Speakers"]);
+    }
+
+    #[test]
+    fn slow_default_change_connects_the_chosen_device_once() {
+        for lag in [200, 700] {
+            let r = SwitchRig::start(lag, HEALTH);
+            r.select("TV");
+            sleep_ms(lag + 10);
+            r.hal(HAL_DEFAULT_OUTPUT_CHANGED, 0);
+            sleep_ms(700);
+            let started = r.started();
+            r.finish();
+            assert_eq!(started[..2], ["Speakers", "TV"], "lag {lag}");
+            assert!(started[2..].iter().all(|u| u == "TV") && started.len() <= 3, "lag {lag}: {started:?}");
+        }
+    }
+
+    #[test]
+    fn a_device_change_in_the_suppressed_time_is_not_lost() {
+        let r = SwitchRig::start(0, HEALTH);
+        r.select("TV");
+        sleep_ms(200); // connected, HAL events still ignored
+        r.backend.devices.lock().pop();
+        *r.backend.default_uid.lock() = "Speakers".to_string();
+        r.hal(HAL_DEVICES_CHANGED, 0);
+        sleep_ms(600);
+        let started = r.started();
+        r.finish();
+        assert_eq!(started, ["Speakers", "TV", "Speakers"]);
+    }
+
+    #[test]
+    fn linked_preset_applies_per_connection_and_keeps_edits_on_reconnect() {
+        let r = SwitchRig::start(0, HEALTH);
+        r.state.write().device_policies.get_mut("TV").unwrap().linked_preset_id = Some("factory-rock".to_string());
+        r.select("TV");
+        sleep_ms(500);
+        assert_eq!(r.state.read().working_advanced.bands[0], 4.0, "applied when the device is connected");
+        r.state.write().working_advanced.bands[0] = 9.0;
+        r.off_and_on();
+        r.send(SupervisorMsg::ReconnectNow);
+        sleep_ms(200);
+        assert_eq!(r.state.read().working_advanced.bands[0], 9.0, "a reconnect keeps the edits");
+        // Unplugged and plugged in again
+        let tv = r.backend.devices.lock().pop().unwrap();
+        r.hal(HAL_DEVICES_CHANGED, 0);
+        sleep_ms(30);
+        r.backend.devices.lock().push(tv);
+        r.hal(HAL_DEVICES_CHANGED, 0);
+        sleep_ms(400);
+        let band = r.state.read().working_advanced.bands[0];
+        r.finish();
+        assert_eq!(band, 4.0, "applied again after the device came back");
+    }
+
+    #[test]
+    fn lowering_the_hardware_volume_ends_the_boost() {
+        let r = SwitchRig::start(0, HEALTH);
+        r.backend.devices.lock()[0].hardware_volume = Some(1.0);
+        let gain = |r: &SwitchRig| r.state.read().device_policies["Speakers"].digital_gain;
+        r.state.write().device_policies.get_mut("Speakers").unwrap().digital_gain = 1.5;
+        r.hal(HAL_VOLUME_CHANGED, 100);
+        sleep_ms(300);
+        assert_eq!(gain(&r), 1.5, "at full volume the boost stays");
+        r.backend.devices.lock()[0].hardware_volume = Some(0.5);
+        r.hal(HAL_VOLUME_CHANGED, 100);
+        sleep_ms(300);
+        let (g, started) = (gain(&r), r.started());
+        r.finish();
+        assert_eq!(g, 1.0);
+        assert_eq!(started.len(), 1, "a volume change must not reconnect");
+    }
+
+    #[test]
+    fn stalled_tap_restarts_a_limited_number_of_times_and_only_while_others_play() {
+        let r = SwitchRig::start(0, Duration::from_millis(80));
+        sleep_ms(400);
+        r.tap_on.store(false, Ordering::Relaxed);
+        sleep_ms(600);
+        assert_eq!(r.started().len(), 1, "a resting tap is normal while nothing plays");
+        r.backend.others_play.store(true, Ordering::SeqCst);
+        sleep_ms(4500);
+        let stalled = r.started().len();
+        r.finish();
+        assert_eq!(stalled, 1 + MAX_TAP_RESTARTS as usize);
     }
 }

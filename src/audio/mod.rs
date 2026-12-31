@@ -14,6 +14,7 @@ pub const HAL_STREAMS_CHANGED: u32 = 5;
 pub const HAL_OVERLOAD: u32 = 6;
 pub const HAL_WILL_SLEEP: u32 = 7;
 pub const HAL_DID_WAKE: u32 = 8;
+pub const HAL_VOLUME_CHANGED: u32 = 9;
 
 extern "C" {
     fn enoia_audio_list_devices_json() -> *mut c_char;

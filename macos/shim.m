@@ -31,6 +31,16 @@ static BOOL gSessionListenersRegistered = NO;
 
 #define ENOIA_MAX_SCRATCH_FRAMES 8192
 
+// Start and stop run on the supervisor thread, the last stop on the main thread while the app quits. Whoever holds
+// this semaphore owns the session state above.
+static _Atomic bool gQuitting = false;
+static dispatch_semaphore_t session_lock(void) {
+    static dispatch_semaphore_t s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ s = dispatch_semaphore_create(1); });
+    return s;
+}
+
 // -----------------------------------------------------------------------------
 // Helpers
 // -----------------------------------------------------------------------------
@@ -547,6 +557,9 @@ static OSStatus hal_device_listener(
             enoia_rust_on_hal_event(ENOIA_HAL_SAMPLE_RATE_CHANGED, inObjectID);
         } else if (sel == kAudioDevicePropertyStreams) {
             enoia_rust_on_hal_event(ENOIA_HAL_STREAMS_CHANGED, inObjectID);
+        } else if (sel == kAudioHardwareServiceDeviceProperty_VirtualMainVolume ||
+                   sel == kAudioDevicePropertyVolumeScalar || sel == kAudioDevicePropertyMute) {
+            enoia_rust_on_hal_event(ENOIA_HAL_VOLUME_CHANGED, inObjectID);
         } else if (sel == kAudioDeviceProcessorOverload) {
             enoia_rust_on_hal_event(ENOIA_HAL_OVERLOAD, inObjectID);
         }
@@ -615,6 +628,23 @@ static OSStatus hal_tap_format_listener(
     return noErr;
 }
 
+// Volume (as in get_device_volume_ns) and mute of the output device: volume keys, Control Center, other apps.
+static void set_volume_listeners(AudioObjectID dev, BOOL on) {
+    const AudioObjectPropertyAddress addrs[] = {
+        { kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain },
+        { kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain },
+        { kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, 1 },
+        { kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain },
+    };
+    for (size_t i = 0; i < sizeof(addrs) / sizeof(addrs[0]); i++) {
+        if (!on) {
+            AudioObjectRemovePropertyListener(dev, &addrs[i], hal_device_listener, NULL);
+        } else if (AudioObjectHasProperty(dev, &addrs[i])) {
+            AudioObjectAddPropertyListener(dev, &addrs[i], hal_device_listener, NULL);
+        }
+    }
+}
+
 static void register_session_listeners(AudioObjectID targetDev, AudioObjectID tapID) {
     if (gSessionListenersRegistered) return;
     gSessionListenersRegistered = YES;
@@ -644,6 +674,7 @@ static void register_session_listeners(AudioObjectID targetDev, AudioObjectID ta
         AudioObjectAddPropertyListener(targetDev, &aliveAddr, hal_device_listener, NULL);
         AudioObjectAddPropertyListener(targetDev, &srAddr, hal_device_listener, NULL);
         AudioObjectAddPropertyListener(targetDev, &streamsAddr, hal_device_listener, NULL);
+        set_volume_listeners(targetDev, YES);
     }
     if (tapID != kAudioObjectUnknown) {
         AudioObjectAddPropertyListener(tapID, &tapFmtAddr, hal_tap_format_listener, NULL);
@@ -679,6 +710,7 @@ static void unregister_session_listeners(AudioObjectID targetDev, AudioObjectID 
         AudioObjectRemovePropertyListener(targetDev, &aliveAddr, hal_device_listener, NULL);
         AudioObjectRemovePropertyListener(targetDev, &srAddr, hal_device_listener, NULL);
         AudioObjectRemovePropertyListener(targetDev, &streamsAddr, hal_device_listener, NULL);
+        set_volume_listeners(targetDev, NO);
     }
     if (tapID != kAudioObjectUnknown) {
         AudioObjectRemovePropertyListener(tapID, &tapFmtAddr, hal_tap_format_listener, NULL);
@@ -785,7 +817,8 @@ static AudioObjectID query_self_process_audio_object(void) {
     return procObjID;
 }
 
-void enoia_audio_stop_session(void) {
+// The caller holds session_lock().
+static void stop_session_locked(void) {
     unregister_session_listeners(gTargetDeviceID, gTapID);
 
     // Stop Stage 1 (Tap) first so CATapMutedWhenTapped immediately restores dry system audio
@@ -814,14 +847,15 @@ void enoia_audio_stop_session(void) {
     gTargetDeviceID = kAudioObjectUnknown;
 }
 
-int32_t enoia_audio_start_session(
+// The caller holds session_lock().
+static int32_t start_session_locked(
     const char *target_uid_utf8,
     void *dsp_ctx,
     double *out_sample_rate,
     uint32_t *out_target_device_id
 ) {
     @autoreleasepool {
-        enoia_audio_stop_session();
+        stop_session_locked();
 
         if (!target_uid_utf8 || !dsp_ctx) return -50;
         NSString *targetUID = [NSString stringWithUTF8String:target_uid_utf8];
@@ -846,12 +880,12 @@ int32_t enoia_audio_start_session(
         };
         AudioComponent comp = AudioComponentFindNext(NULL, &desc);
         if (comp == NULL) {
-            enoia_audio_stop_session();
+            stop_session_locked();
             return -10;
         }
         OSStatus err = AudioComponentInstanceNew(comp, &gOutputUnit);
         if (err != noErr || gOutputUnit == NULL) {
-            enoia_audio_stop_session();
+            stop_session_locked();
             return (int32_t)(err != noErr ? err : -11);
         }
 
@@ -865,7 +899,7 @@ int32_t enoia_audio_start_session(
             sizeof(disableInput)
         );
         if (err != noErr) {
-            enoia_audio_stop_session();
+            stop_session_locked();
             return (int32_t)err;
         }
 
@@ -879,7 +913,7 @@ int32_t enoia_audio_start_session(
             sizeof(enableOutput)
         );
         if (err != noErr) {
-            enoia_audio_stop_session();
+            stop_session_locked();
             return (int32_t)err;
         }
 
@@ -892,7 +926,7 @@ int32_t enoia_audio_start_session(
             sizeof(targetDevID)
         );
         if (err != noErr) {
-            enoia_audio_stop_session();
+            stop_session_locked();
             return (int32_t)err;
         }
 
@@ -934,7 +968,7 @@ int32_t enoia_audio_start_session(
             sizeof(outFmt)
         );
         if (err != noErr) {
-            enoia_audio_stop_session();
+            stop_session_locked();
             return (int32_t)err;
         }
 
@@ -950,13 +984,13 @@ int32_t enoia_audio_start_session(
             sizeof(cbStruct)
         );
         if (err != noErr) {
-            enoia_audio_stop_session();
+            stop_session_locked();
             return (int32_t)err;
         }
 
         err = AudioUnitInitialize(gOutputUnit);
         if (err != noErr) {
-            enoia_audio_stop_session();
+            stop_session_locked();
             return (int32_t)err;
         }
 
@@ -974,7 +1008,7 @@ int32_t enoia_audio_start_session(
 
         err = AudioHardwareCreateProcessTap(tapDesc, &gTapID);
         if (err != noErr || gTapID == kAudioObjectUnknown) {
-            enoia_audio_stop_session();
+            stop_session_locked();
             return (int32_t)(err != noErr ? err : -1);
         }
 
@@ -987,7 +1021,7 @@ int32_t enoia_audio_start_session(
         };
         err = AudioObjectGetPropertyData(gTapID, &tapUIDAddr, 0, NULL, &tapUIDSize, &tapUIDRef);
         if (err != noErr || tapUIDRef == NULL) {
-            enoia_audio_stop_session();
+            stop_session_locked();
             return (int32_t)(err != noErr ? err : -2);
         }
         NSString *tapUID = (__bridge_transfer NSString *)tapUIDRef;
@@ -1024,13 +1058,13 @@ int32_t enoia_audio_start_session(
 
         err = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)aggDesc, &gAggDeviceID);
         if (err != noErr || gAggDeviceID == kAudioObjectUnknown) {
-            enoia_audio_stop_session();
+            stop_session_locked();
             return (int32_t)(err != noErr ? err : -3);
         }
 
         err = AudioDeviceCreateIOProcID(gAggDeviceID, enoia_tap_input_ioproc, dsp_ctx, &gIOProcID);
         if (err != noErr || gIOProcID == NULL) {
-            enoia_audio_stop_session();
+            stop_session_locked();
             return (int32_t)(err != noErr ? err : -4);
         }
 
@@ -1042,18 +1076,44 @@ int32_t enoia_audio_start_session(
 
         err = AudioOutputUnitStart(gOutputUnit);
         if (err != noErr) {
-            enoia_audio_stop_session();
+            stop_session_locked();
             return (int32_t)err;
         }
 
         err = AudioDeviceStart(gAggDeviceID, gIOProcID);
         if (err != noErr) {
-            enoia_audio_stop_session();
+            stop_session_locked();
             return (int32_t)err;
         }
 
         return noErr;
     }
+}
+
+void enoia_audio_stop_session(void) {
+    dispatch_semaphore_wait(session_lock(), DISPATCH_TIME_FOREVER);
+    stop_session_locked();
+    dispatch_semaphore_signal(session_lock());
+}
+
+int32_t enoia_audio_start_session(
+    const char *target_uid_utf8,
+    void *dsp_ctx,
+    double *out_sample_rate,
+    uint32_t *out_target_device_id
+) {
+    dispatch_semaphore_wait(session_lock(), DISPATCH_TIME_FOREVER);
+    int32_t err = gQuitting ? -128 : start_session_locked(target_uid_utf8, dsp_ctx, out_sample_rate, out_target_device_id);
+    dispatch_semaphore_signal(session_lock());
+    return err;
+}
+
+void enoia_audio_shutdown(void) {
+    gQuitting = true;
+    // On a timeout CoreAudio hangs in the other thread; macOS then cleans up when the process ends.
+    if (dispatch_semaphore_wait(session_lock(), dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0) return;
+    stop_session_locked();
+    dispatch_semaphore_signal(session_lock());
 }
 
 void enoia_open_audio_capture_settings(void) {
@@ -1286,7 +1346,7 @@ static EnoiaAppDelegate *gAppDelegate = nil;
 - (void)applicationWillTerminate:(NSNotification *)notification {
     (void)notification;
     enoia_rust_on_app_will_terminate();
-    enoia_audio_stop_session();
+    enoia_audio_shutdown();
 }
 
 - (void)applyAlwaysOnTop:(BOOL)on {

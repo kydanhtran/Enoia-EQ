@@ -233,7 +233,6 @@ impl TapResamplerBridge {
         f64::from_bits(self.tap_sr_bits.load(Ordering::Relaxed))
     }
 
-    #[allow(dead_code)]
     pub fn tap_callbacks(&self) -> u64 {
         self.tap_callbacks.load(Ordering::Acquire)
     }

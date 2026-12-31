@@ -235,6 +235,11 @@ impl DspEngine {
         self.io_callback_count.load(Ordering::Acquire)
     }
 
+    /// Callbacks of the process tap. `io_callback_count` counts the output side only.
+    pub fn tap_callback_count(&self) -> u64 {
+        self.bridge.tap_callbacks()
+    }
+
     pub fn raw_input_peak(&self) -> f32 {
         f32::from_bits(self.raw_input_peak_bits.load(Ordering::Relaxed))
     }

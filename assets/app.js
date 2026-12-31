@@ -515,6 +515,10 @@
       wb.every((b, i) => b.filterType === pb[i].filterType && !!b.bypass === !!pb[i].bypass &&
         eq(b.frequency, pb[i].frequency) && eq(b.gain, pb[i].gain) && eq(b.bandwidthOct, pb[i].bandwidthOct));
   }
+  // Edited = the working values differ from the selected preset. Without a preset ("Manual") the user's edits decide.
+  function syncEdited() {
+    if (selectedPreset()) store.edited = !matchesSelected();
+  }
   function markEdited() {
     if (!store.state) return;
     store.edited = true;
@@ -564,6 +568,7 @@
     cancelEqDrags();
     store.state.activeMode = next;
     store.edited = false;
+    syncEdited();
     postIpc("setMode", { mode: next });
     renderFullState();
   }
@@ -1902,7 +1907,7 @@
     for (const d of [...drags]) d.reapply?.(); // dragged controls keep their own value, the rest follows the push
     const key = `${store.state?.activeMode}|${activePresetId()}`;
     if (key !== store.presetKey) { store.presetKey = key; store.edited = false; }
-    else if (store.edited && matchesSelected()) store.edited = false; // the selected preset was applied again
+    syncEdited();
     renderFullState();
   };
 
@@ -1912,6 +1917,8 @@
     store.devices = payload.devices || [];
     store.connection = payload.connection || null;
     deviceGuard(devBefore);
+    const rate = store.connection?.kind === "connected" && store.connection.sampleRate;
+    if (rate && rate !== store.sampleRate) { store.sampleRate = rate; graph.requestStatic(); }
     renderStatus();
     renderOutput();
     optSync();
