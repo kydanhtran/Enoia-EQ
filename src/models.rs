@@ -303,6 +303,8 @@ pub struct AppState {
     pub spatial_enabled: bool,
     pub spatial_space: String,
     pub spatial_amount: f64,
+    /// Clear voice: "off", "low" or "high" (a tolerant string like `theme`).
+    pub clear_voice: String,
 }
 
 impl Default for AppState {
@@ -330,6 +332,7 @@ impl Default for AppState {
             spatial_enabled: false,
             spatial_space: "studio".to_string(),
             spatial_amount: 50.0,
+            clear_voice: "off".to_string(),
         }
     }
 }

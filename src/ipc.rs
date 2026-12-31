@@ -6,7 +6,7 @@ use crate::audio::{
     set_device_volume,
 };
 use crate::dsp::fft::ParkingAnalyzer;
-use crate::dsp::{spatial, spectrum_bin_frequencies, DspEngine};
+use crate::dsp::{spatial, spectrum_bin_frequencies, voice, DspEngine};
 use crate::models::{
     default_expert_bands, limited_bands, AdvancedGains, AppState, BandwidthUnit, BasicGains, ConnectionStatus,
     DeviceInfo, DevicePolicy, EqMode, ParametricBand, Preset, SelectedPresets, TelemetrySnapshot,
@@ -90,6 +90,7 @@ enum IpcCmd {
     SetPeakLimiter { enabled: bool },
     SetAutoGain { enabled: bool },
     SetSpatial { enabled: bool, space: String, amount: f64 },
+    SetClearVoice { level: String },
     SetPreamp { db: f64 },
     SetBalance { balance: f64 },
     SetSpectrumEnabled { enabled: bool },
@@ -471,6 +472,11 @@ impl AppRuntime {
                     st.spatial_space = space.to_string();
                     st.spatial_amount = amount;
                 }
+                save = true;
+                notify_dsp = true;
+            }
+            IpcCmd::SetClearVoice { level } => {
+                self.state.write().clear_voice = voice::normalise(&level).to_string();
                 save = true;
                 notify_dsp = true;
             }
@@ -1064,6 +1070,7 @@ mod tests {
             json!({"cmd": "setDeviceVolume", "uid": "u", "volume": 0.5}),
             json!({"cmd": "setDeviceMute", "uid": "u", "muted": true}),
             json!({"cmd": "updateDevicePolicy", "uid": "u", "autoSelect": true, "linkedPresetId": null, "digitalGain": 1.0}),
+            json!({"cmd": "setClearVoice", "level": "low"}),
             json!({"cmd": "reconnect"}),
             json!({"cmd": "openAudioCaptureSettings"}),
         ];

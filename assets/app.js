@@ -1824,6 +1824,7 @@
   // Segmented controls in the options popover: the value shown and what a click does.
   let optPage = "audio";
   const OPTSEG = {
+    voice: { get: (s) => (["low", "high"].includes(s.clearVoice) ? s.clearVoice : "off"), set(s, v) { s.clearVoice = v; postIpc("setClearVoice", { level: v }); } },
     bw: { get: (s) => s.bandwidthUnit, set(s, v) { s.bandwidthUnit = v; postIpc("setBandwidthUnit", { unit: v }); strips.forEach((_, i) => syncStrip(i)); } },
     page: { get: () => optPage, set(_, v) { showOptPage(v); } },
     theme: { get: () => themePref(), set(s, v) { s.theme = v; postIpc("setTheme", { theme: v }); renderTheme(); } },
@@ -1947,6 +1948,8 @@
       `<div class="orow">${lab("o-sp", "Spatial Audio", "Places the music in a room in front of you. Best with headphones; on speakers it only adds the room.")}${sw("spatial", "o-sp", "o-sp-d")}</div>` +
       `<div class="orow">${lab("o-space", "Space", "Surround adds virtual speakers beside, behind and above you. They need headphones; on speakers you only hear the room.")}<button type="button" class="menu-btn" id="spaceBtn" aria-haspopup="menu" aria-expanded="false" aria-labelledby="o-space spaceTxt"><span class="txt" id="spaceTxt"></span>${icon("i-chev", "s chev")}</button></div>` +
       `<div class="orow">${lab("o-amt", "Amount", "How much of the room you hear. Double-click for the default.")}<div id="spAmt"></div><output class="num" id="spAmtVal" for="spAmt"></output></div>` +
+      `</div><div class="g">` +
+      `<div class="orow">${lab("o-voice", "Clear voice", "Brings speech in films and podcasts forward. Works on speakers and headphones, also with Spatial Audio off.")}${seg("voice", 'aria-labelledby="o-voice" aria-describedby="o-voice-d"', [["off", "Off"], ["low", "Low"], ["high", "High"]])}</div>` +
       `</div></div>` +
       `<div data-page="app" hidden>` +
       `<div class="g">` +

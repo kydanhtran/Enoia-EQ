@@ -6,12 +6,14 @@ pub mod fft;
 mod perf;
 pub mod resampler;
 pub mod spatial;
+pub mod voice;
 
 use crate::dsp::biquad::{process_chunk, BiquadCoeffs, StereoBiquadState};
 pub use crate::dsp::biquad::BLK;
 use crate::dsp::fft::{SpscAudioRing, SPECTRUM_BINS};
 use crate::dsp::resampler::TapResamplerBridge;
 use crate::dsp::spatial::{SpatialEngine, SpatialParams};
+use crate::dsp::voice::{VoiceEngine, VoiceParams};
 use crate::models::{
     AppState, EqMode, FilterType, ADVANCED_FREQUENCIES, BASIC_BASS_FREQ, BASIC_MID_FREQ,
     BASIC_TREBLE_FREQ,
@@ -37,6 +39,8 @@ pub struct CompiledDspChain {
     pub post_gain_r: f64,
     /// Room and crossfeed, applied after the EQ and before volume, balance and limiter.
     pub spatial: SpatialParams,
+    /// Clear voice, between the EQ and the room.
+    pub voice: VoiceParams,
     pub peak_limiter: bool,
     pub sample_rate: f64,
     pub reset_generation: u64,
@@ -57,6 +61,7 @@ impl Default for CompiledDspChain {
             post_gain_l: 1.0,
             post_gain_r: 1.0,
             spatial: spatial::compile(false, false, 0, 50.0, 48000.0),
+            voice: voice::compile("off", 48000.0),
             peak_limiter: true,
             sample_rate: 48000.0,
             reset_generation: 0,
@@ -126,6 +131,7 @@ struct RtWorkerState {
     /// Bit k set = slot k was in use in the previous chunk.
     used_slots: u32,
     spatial: SpatialEngine,
+    voice: VoiceEngine,
     limiter_env: f64,
     last_reset_gen: u64,
     fade_samples_left: usize,
@@ -144,6 +150,7 @@ impl Default for RtWorkerState {
             eq_idle: false,
             used_slots: 0,
             spatial: SpatialEngine::new(),
+            voice: VoiceEngine::new(),
             limiter_env: 0.0,
             last_reset_gen: 0,
             fade_samples_left: 0,
@@ -344,6 +351,7 @@ impl DspEngine {
             }
             rt.eq_idle = false;
             rt.spatial.reset();
+            rt.voice.reset();
             rt.limiter_env = 0.0;
             let fade_len = ((chain.sample_rate.max(8000.0) * 0.020) as usize).clamp(64, 4096);
             rt.fade_total_samples = fade_len;
@@ -425,6 +433,7 @@ impl DspEngine {
                         rt.eq_idle = true;
                     }
                 }
+                rt.voice.process(&chain.voice, bl, br);
                 // 2b. The room, also while the EQ sleeps: the tail goes on after the sound has stopped.
                 rt.spatial.process(&chain.spatial, bl, br);
             } else {
@@ -553,6 +562,7 @@ pub fn compile_chain(
             state.spatial_amount,
             sample_rate,
         ),
+        voice: voice::compile(&state.clear_voice, sample_rate),
         peak_limiter: state.peak_limiter,
         sample_rate: sample_rate.max(8000.0),
         reset_generation,
@@ -991,6 +1001,22 @@ mod tests {
         let mut off = st.clone();
         off.spatial_enabled = false;
         assert_ne!(format!("{:?}", compile_chain(&off, 48000.0, 1.0, true, 0).spatial), format!("{:?}", hp.spatial));
+    }
+
+    #[test]
+    fn clear_voice_reaches_the_output_and_stops_with_the_app_switch() {
+        let run = |level: &str, enabled: bool| {
+            let mut st = AppState { clear_voice: level.to_string(), enabled, auto_gain_compensate: false, ..AppState::default() };
+            st.peak_limiter = false;
+            let dsp = DspEngine::new();
+            dsp.compile_and_publish(&st, 48000.0, 1.0, false, true);
+            let x: Vec<f32> = (0..48000).map(|i| 0.1 * (2.0 * std::f32::consts::PI * 1800.0 * i as f32 / 48000.0).sin()).collect();
+            let (mut l, mut r) = (vec![0f32; 48000], vec![0f32; 48000]);
+            unsafe { dsp.process_frames(x.as_ptr(), x.as_ptr(), 1, l.as_mut_ptr(), r.as_mut_ptr(), 1, 48000) };
+            l[24000..].iter().fold(0f32, |m, v| m.max(v.abs())) / 0.1
+        };
+        assert!((run("off", true) - 1.0).abs() < 0.01 && (run("high", false) - 1.0).abs() < 0.01);
+        assert!(run("high", true) > 1.3 && run("low", true) > 1.1);
     }
 
     #[test]
