@@ -186,6 +186,22 @@
     </div>
   </div>
 
+  <!-- Import / export presets as text -->
+  <div class="scrim" id="ioScrim" hidden>
+    <div class="dialog" id="ioDlg" role="dialog" aria-modal="true" aria-labelledby="ioTitle">
+      <h2 class="dialog-head" id="ioTitle">Import presets</h2>
+      <div class="dialog-body">
+        <label class="lbl" for="ioText" id="ioLabel"></label>
+        <textarea class="dialog-input dialog-text" id="ioText" rows="8" autocomplete="off" spellcheck="false"></textarea>
+        <p class="io-err" id="ioErr" role="alert"></p>
+      </div>
+      <div class="dialog-foot">
+        <button type="button" class="btn" id="ioCancel">Cancel</button>
+        <button type="button" class="btn primary" id="ioOk">Import</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast" role="status" aria-live="polite" hidden><span class="tdot"></span><span id="toastText"></span></div>
   <div class="tip" id="tip" role="tooltip"></div>
   <script src="enoia://app/app.js"></script>

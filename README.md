@@ -12,6 +12,9 @@ A system-wide equalizer for macOS 14.2 or later, written in Rust. It has three m
 ## Spatial Audio
 Places a stereo recording in a room: a light headphone crossfeed, early reflections and a room tail, with four spaces and one Amount slider. On speakers it only adds the room. It does not do head tracking or Dolby Atmos, because the app receives the finished stereo mix.
 
+## Presets: import and export
+The menu next to "Save as new" exports one preset or all of yours as text, and imports that text again. It also accepts a parametric EQ in the Equalizer APO format, which is what [AutoEq](https://github.com/jaakkopasanen/AutoEq) offers for many headphones: paste the contents of its `ParametricEQ.txt`. The same menu has Undo and Redo (⌘Z and ⇧⌘Z).
+
 ## How it works
 Enoia EQ uses the CoreAudio Process Tap API (`CATapDescription`) with a private aggregate device. It does not install a virtual audio driver. It follows the macOS default output, so the hardware volume keys, Control Center and Bluetooth devices keep working as usual. It changes that default only when you choose another device in the app, or when the current one is a virtual device or has auto-select turned off.
 

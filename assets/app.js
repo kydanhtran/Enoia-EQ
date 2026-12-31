@@ -370,7 +370,7 @@
     if (e.key === "Escape" && menus.length) { e.preventDefault(); closeTop(true); }
   });
   document.addEventListener("keydown", (e) => { // page menus, fields and dialogs handle Escape first
-    if (e.key !== "Escape" || e.defaultPrevented || e.repeat || e.isComposing || !store.state?.popoverMode || !$("#nameScrim").hidden) return;
+    if (e.key !== "Escape" || e.defaultPrevented || e.repeat || e.isComposing || !store.state?.popoverMode || dialogOpen()) return;
     e.preventDefault();
     postIpc("hidePopover");
   });
@@ -437,6 +437,7 @@
     });
   }
 
+  const dialogOpen = () => $$(".scrim").some((s) => !s.hidden);
   const tip = $("#tip");
   let tipTimer = 0;
   document.addEventListener("pointerover", (e) => {
@@ -523,7 +524,75 @@
     if (!store.state) return;
     store.edited = true;
     renderPresetRow();
+    history.note();
   }
+
+  // =========================================================================
+  // UNDO / REDO: whole EQ settings (all modes, selected presets). One step = the edits until 400 ms of quiet.
+  // =========================================================================
+  const history = (() => {
+    const LIMIT = 100;
+    const undo = [], redo = []; // {mode, before, after}
+    let cur = null, timer = null;
+    const snap = () => {
+      const s = store.state;
+      return JSON.parse(JSON.stringify({
+        basic: s.workingBasic, advanced: s.workingAdvanced, expertGlobal: s.workingExpertGlobal,
+        expertBands: s.workingExpertBands, selectedPresetIds: s.selectedPresetIds,
+      }));
+    };
+    // Numbers that went through Rust can differ in the last digit
+    const key = (v) => JSON.stringify(v, (_, x) => (typeof x === "number" ? Number(x.toFixed(5)) : x));
+    const eqKey = (v) => key([v.basic, v.advanced, v.expertGlobal, v.expertBands]);
+    function flush() {
+      clearTimeout(timer);
+      timer = null;
+      if (!store.state) return;
+      const now = snap();
+      // A new selected preset with the same values (just saved, for example) is no step of its own
+      if (cur && eqKey(now) !== eqKey(cur)) {
+        undo.push({ mode: store.state.activeMode, before: cur, after: now });
+        if (undo.length > LIMIT) undo.shift();
+        redo.length = 0;
+      }
+      cur = now;
+    }
+    function note() {
+      if (!cur) { flush(); return; }
+      clearTimeout(timer);
+      timer = setTimeout(() => { if ([...drags].some((d) => d.eq)) note(); else flush(); }, 400);
+    }
+    function go(from, to, side) {
+      if (!store.state) return;
+      cancelEqDrags();
+      flush();
+      const step = from.pop();
+      if (!step) return;
+      to.push(step);
+      cur = step[side];
+      const c = JSON.parse(JSON.stringify(cur)), s = store.state;
+      // At once, not only with the answer: a second undo may come before it
+      s.activeMode = step.mode;
+      s.workingBasic = c.basic; s.workingAdvanced = c.advanced; s.workingExpertGlobal = c.expertGlobal;
+      s.workingExpertBands = c.expertBands; s.selectedPresetIds = c.selectedPresetIds;
+      store.edited = false;
+      syncEdited();
+      postIpc("restoreEq", { mode: step.mode, ...cur });
+      renderFullState();
+    }
+    return {
+      note,
+      undo: () => go(undo, redo, "before"),
+      redo: () => go(redo, undo, "after"),
+      can() { if (timer) flush(); return { undo: undo.length > 0, redo: redo.length > 0 }; },
+    };
+  })();
+  document.addEventListener("keydown", (e) => {
+    if (!(e.metaKey || e.ctrlKey) || e.altKey || e.key.toLowerCase() !== "z") return;
+    if (e.target.matches?.("input, textarea") || dialogOpen()) return; // text fields have their own undo
+    e.preventDefault();
+    if (e.shiftKey) history.redo(); else history.undo();
+  });
 
   // =========================================================================
   // TOP STRIP
@@ -704,9 +773,11 @@
     },
   });
 
+  const NO_MUTE = "This device has no mute. Drag the volume to 0 instead";
   $("#mute").addEventListener("click", () => {
     const dev = getActiveDevice();
     if (!dev) return;
+    if (dev.canMute === false) { showToast(NO_MUTE, "warn"); return; }
     postIpc("setDeviceMute", { uid: dev.uid, muted: !dev.isMuted });
   });
 
@@ -731,7 +802,8 @@
       b.innerHTML = icon(muted ? "i-volume-off" : "i-volume");
       const lab = muted ? "Unmute" : "Mute";
       b.setAttribute("aria-label", lab);
-      b.dataset.tip = lab;
+      b.dataset.tip = dev.canMute === false ? NO_MUTE : lab;
+      b.setAttribute("aria-disabled", String(dev.canMute === false));
       $(".out-vol").classList.toggle("is-muted", muted);
     }
     $("#mute").disabled = !dev;
@@ -774,6 +846,7 @@
   menuTrigger($("#presetMore"), () => {
     if (!store.state) return;
     const sel = selectedPreset();
+    const can = history.can();
     const canEdit = Boolean(sel && !sel.isFactory);
     const items = [
       { id: "update", t: "Update preset", icon: "i-refresh", cmd: true, disabled: !(canEdit && store.edited), meta: sel && sel.isFactory ? "Factory preset" : "" },
@@ -781,11 +854,25 @@
       { id: "delete", t: "Delete", icon: "i-trash", cmd: true, danger: true, disabled: !canEdit, meta: sel && sel.isFactory ? "Factory preset" : "" },
       { id: "zero", t: "Reset to 0 dB", icon: "i-reset", cmd: true },
     ];
-    menuList($("#presetMore"), [{ items }], (it) => {
+    const steps = [
+      { id: "undo", t: "Undo", cmd: true, disabled: !can.undo, meta: "⌘Z" },
+      { id: "redo", t: "Redo", cmd: true, disabled: !can.redo, meta: "⇧⌘Z" },
+    ];
+    const io = [
+      { id: "import", t: "Import…", cmd: true },
+      { id: "export", t: "Export this preset…", cmd: true, disabled: !sel },
+      { id: "exportAll", t: "Export all of yours…", cmd: true, disabled: !store.state.presets.some((p) => !p.isFactory) },
+    ];
+    menuList($("#presetMore"), [{ items: steps }, { items }, { items: io }], (it) => {
       if (it.id === "update") { store.edited = false; postIpc("updateSelectedPreset"); renderPresetRow(); }
       else if (it.id === "rename") { if (sel) openNameDialog("rename", sel.name, $("#presetMore")); }
       else if (it.id === "delete") { if (sel) postIpc("deletePreset", { id: sel.id }); }
       else if (it.id === "zero") resetFlat();
+      else if (it.id === "undo") history.undo();
+      else if (it.id === "redo") history.redo();
+      else if (it.id === "import") openIo(null);
+      else if (it.id === "export") { if (sel) openIo([sel]); }
+      else if (it.id === "exportAll") openIo(store.state.presets.filter((p) => !p.isFactory));
     }, { label: "Preset actions", alignEnd: true });
   });
   $("#saveNew").addEventListener("click", () => openNameDialog("save", "", $("#saveNew")));
@@ -809,6 +896,110 @@
     markEdited();
     renderFullState();
   }
+
+  // Import / export dialog. Import takes text exported here or a parametric EQ in the Equalizer APO format (AutoEq).
+  const APO_TYPES = {
+    PK: "peaking", PEQ: "peaking", MODAL: "peaking", LP: "lowPass", HP: "highPass", LPQ: "resonantLowPass", HPQ: "resonantHighPass",
+    BP: "bandPass", NO: "notch", LS: "lowShelf", HS: "highShelf", LSC: "lowShelf", HSC: "highShelf",
+  };
+  function parseApo(text) {
+    const bands = [];
+    let preamp = 0, skipped = 0;
+    for (const line of text.split(/\r?\n/)) {
+      const pre = line.match(/^\s*Preamp\s*:\s*([-+\d.]+)\s*dB/i);
+      if (pre) { preamp = parseFloat(pre[1]) || 0; continue; }
+      const f = line.match(/^\s*Filter\s*\d*\s*:\s*(ON|OFF)\s+([A-Z]+)\b(.*)$/i);
+      if (!f) continue;
+      const num = (re) => { const m = f[3].match(re); return m ? parseFloat(m[1]) : NaN; };
+      const fc = num(/\bFc\s+([\d.]+)/i), gain = num(/\bGain\s+([-+\d.]+)/i), q = num(/\bQ\s+([\d.]+)/i);
+      const bw = num(/\bBW\s+Oct\s+([\d.]+)/i);
+      if (f[2].toUpperCase() === "NONE") continue;
+      let type = APO_TYPES[f[2].toUpperCase()];
+      if (!type || !(fc > 0)) { skipped++; continue; }
+      const width = q > 0 ? bwFromQ(q) : bw > 0 ? clamp(bw, 0.05, 5) : 1;
+      if (q > 0 && type === "lowShelf") type = "resonantLowShelf"; // the plain shelves have a fixed Q
+      if (q > 0 && type === "highShelf") type = "resonantHighShelf";
+      bands.push({
+        id: `band-${Date.now()}-${bands.length}`, frequency: clamp(fc, 20, 20000), gain: clamp(gain || 0, -24, 24),
+        bandwidthOct: width, filterType: type, bypass: f[1].toUpperCase() === "OFF",
+      });
+    }
+    return { bands, preamp, skipped };
+  }
+  function parseImport(text) {
+    const stamp = Date.now();
+    if (/^\s*[[{]/.test(text)) {
+      let data;
+      try { data = JSON.parse(text); } catch { return { error: "The text is incomplete or damaged. Copy all of it and try again." }; }
+      const list = (Array.isArray(data) ? data : [data]).filter((p) => p && typeof p === "object" && p.mode && p.basic && p.advanced && p.expertBands);
+      if (!list.length) return { error: "No presets found in this text." };
+      return { presets: list.map((p, i) => ({ ...p, id: `user-${stamp}-${i}`, isFactory: false })) };
+    }
+    const { bands, preamp, skipped } = parseApo(text);
+    if (!bands.length) return { error: "No presets found. Paste text exported from Enoia EQ, or an AutoEq parametric EQ." };
+    if (bands.length > MAX_BANDS) return { error: `This EQ has ${bands.length} filters. Enoia EQ can use up to ${MAX_BANDS}.` };
+    if (skipped) return { error: `${skipped} of the filters are of a type that Enoia EQ doesn't have.` };
+    const names = new Set((store.state?.presets || []).map((p) => p.name));
+    let name = "Imported EQ";
+    for (let n = 2; names.has(name); n++) name = `Imported EQ ${n}`;
+    return { presets: [{
+      id: `user-${stamp}-0`, name, mode: "expert", isFactory: false, basic: { bass: 0, mid: 0, treble: 0 },
+      advanced: { global: 0, bands: Array(10).fill(0) }, expertGlobal: clamp(preamp, -24, 24), expertBands: bands,
+    }] };
+  }
+  let ioExport = false;
+  function openIo(presets) { // null = import
+    ioExport = !!presets;
+    setText($("#ioTitle"), !ioExport ? "Import presets" : presets.length === 1 ? "Export preset" : `Export ${presets.length} presets`);
+    setText($("#ioLabel"), ioExport ? "Copy this text to keep or share it" : "Paste a preset or an AutoEq EQ");
+    setText($("#ioOk"), ioExport ? "Copy" : "Import");
+    setText($("#ioCancel"), ioExport ? "Close" : "Cancel");
+    setText($("#ioErr"), "");
+    const t = $("#ioText");
+    t.readOnly = ioExport;
+    t.placeholder = ioExport ? "" : "Preamp: -6.2 dB\nFilter 1: ON PK Fc 105 Hz Gain 5.5 dB Q 0.70\n…";
+    t.value = ioExport ? JSON.stringify(presets, null, 1) : "";
+    $("#ioOk").disabled = !ioExport;
+    $("#ioScrim").hidden = false;
+    t.focus();
+    if (ioExport) t.select();
+    t.scrollTop = 0;
+  }
+  function closeIo() {
+    $("#ioScrim").hidden = true;
+    $("#ioText").value = "";
+    $("#presetMore").focus({ preventScroll: true });
+  }
+  function submitIo() {
+    const t = $("#ioText");
+    if (ioExport) {
+      t.focus();
+      t.select();
+      if (!document.execCommand("copy")) { setText($("#ioErr"), "Couldn't copy. Press ⌘C instead."); return; }
+      closeIo();
+      showToast("Copied", "ok");
+      return;
+    }
+    const r = parseImport(t.value);
+    if (r.error) { setText($("#ioErr"), r.error); t.focus(); return; }
+    closeIo();
+    cancelEqDrags();
+    postIpc("importPresetsJson", { json: JSON.stringify(r.presets) });
+  }
+  $("#ioCancel").addEventListener("click", closeIo);
+  $("#ioOk").addEventListener("click", submitIo);
+  $("#ioText").addEventListener("input", () => { $("#ioOk").disabled = !ioExport && !$("#ioText").value.trim(); setText($("#ioErr"), ""); });
+  $("#ioScrim").addEventListener("pointerdown", (e) => { if (e.target === $("#ioScrim") && (ioExport || !$("#ioText").value)) closeIo(); });
+  document.addEventListener("keydown", (e) => {
+    if ($("#ioScrim").hidden) return;
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeIo(); }
+    else if (e.key === "Tab") {
+      const f = [$("#ioText"), $("#ioCancel"), $("#ioOk")].filter((n) => !n.disabled);
+      const i = f.indexOf(document.activeElement);
+      e.preventDefault();
+      f[(i + (e.shiftKey ? -1 : 1) + f.length) % f.length].focus();
+    }
+  }, true);
 
   // Name dialog (save new / rename)
   let nameMode = "save";
@@ -1908,6 +2099,7 @@
     const key = `${store.state?.activeMode}|${activePresetId()}`;
     if (key !== store.presetKey) { store.presetKey = key; store.edited = false; }
     syncEdited();
+    history.note();
     renderFullState();
   };
 

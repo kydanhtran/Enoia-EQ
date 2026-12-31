@@ -871,6 +871,7 @@ mod tests {
             is_default: false,
             hardware_volume: Some(0.5),
             is_muted: false,
+            can_mute: true,
             is_headphones: false,
         }
     }
@@ -1378,6 +1379,7 @@ mod tests {
                 is_default: true,
                 hardware_volume: Some(0.5),
                 is_muted: false,
+                can_mute: true,
                 is_headphones: false,
             }],
         });

@@ -289,6 +289,17 @@ static NSNumber *get_device_volume_ns(AudioObjectID devID) {
     return nil;
 }
 
+static BOOL device_can_mute(AudioObjectID devID) {
+    AudioObjectPropertyAddress addr = {
+        kAudioDevicePropertyMute,
+        kAudioObjectPropertyScopeOutput,
+        kAudioObjectPropertyElementMain
+    };
+    Boolean settable = false;
+    return AudioObjectHasProperty(devID, &addr) &&
+        AudioObjectIsPropertySettable(devID, &addr, &settable) == noErr && settable;
+}
+
 static BOOL get_device_muted(AudioObjectID devID) {
     UInt32 muted = 0;
     UInt32 size = sizeof(muted);
@@ -306,104 +317,113 @@ static BOOL get_device_muted(AudioObjectID devID) {
 
 // -----------------------------------------------------------------------------
 // Public Audio Functions (Device Enumeration & Control)
+// The Rust threads that call these have no autorelease pool of their own, so every function brings one.
 // -----------------------------------------------------------------------------
 
 char *enoia_audio_get_default_output_uid(void) {
-    AudioObjectID defID = kAudioObjectUnknown;
-    UInt32 size = sizeof(defID);
-    AudioObjectPropertyAddress addr = {
-        kAudioHardwarePropertyDefaultOutputDevice,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &defID) != noErr) {
-        return strdup("");
-    }
-    return copy_nsstring_utf8(get_device_uid_string(defID));
-}
-
-int32_t enoia_audio_set_default_output_uid(const char *uid_utf8) {
-    if (!uid_utf8) return -50;
-    NSString *uid = [NSString stringWithUTF8String:uid_utf8];
-    AudioObjectID devID = find_device_id_by_uid(uid);
-    if (devID == kAudioObjectUnknown) return -1;
-
-    AudioObjectPropertyAddress outAddr = {
-        kAudioHardwarePropertyDefaultOutputDevice,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    OSStatus err = AudioObjectSetPropertyData(kAudioObjectSystemObject, &outAddr, 0, NULL, sizeof(devID), &devID);
-    if (err == noErr) {
-        AudioObjectPropertyAddress sysAddr = {
-            kAudioHardwarePropertyDefaultSystemOutputDevice,
+    @autoreleasepool {
+        AudioObjectID defID = kAudioObjectUnknown;
+        UInt32 size = sizeof(defID);
+        AudioObjectPropertyAddress addr = {
+            kAudioHardwarePropertyDefaultOutputDevice,
             kAudioObjectPropertyScopeGlobal,
             kAudioObjectPropertyElementMain
         };
-        AudioObjectSetPropertyData(kAudioObjectSystemObject, &sysAddr, 0, NULL, sizeof(devID), &devID);
+        if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &defID) != noErr) {
+            return strdup("");
+        }
+        return copy_nsstring_utf8(get_device_uid_string(defID));
     }
-    return (int32_t)err;
+}
+
+int32_t enoia_audio_set_default_output_uid(const char *uid_utf8) {
+    @autoreleasepool {
+        if (!uid_utf8) return -50;
+        NSString *uid = [NSString stringWithUTF8String:uid_utf8];
+        AudioObjectID devID = find_device_id_by_uid(uid);
+        if (devID == kAudioObjectUnknown) return -1;
+
+        AudioObjectPropertyAddress outAddr = {
+            kAudioHardwarePropertyDefaultOutputDevice,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        OSStatus err = AudioObjectSetPropertyData(kAudioObjectSystemObject, &outAddr, 0, NULL, sizeof(devID), &devID);
+        if (err == noErr) {
+            AudioObjectPropertyAddress sysAddr = {
+                kAudioHardwarePropertyDefaultSystemOutputDevice,
+                kAudioObjectPropertyScopeGlobal,
+                kAudioObjectPropertyElementMain
+            };
+            AudioObjectSetPropertyData(kAudioObjectSystemObject, &sysAddr, 0, NULL, sizeof(devID), &devID);
+        }
+        return (int32_t)err;
+    }
 }
 
 int32_t enoia_audio_set_device_volume(const char *uid_utf8, float volume) {
-    if (!uid_utf8) return -50;
-    NSString *uid = [NSString stringWithUTF8String:uid_utf8];
-    AudioObjectID devID = find_device_id_by_uid(uid);
-    if (devID == kAudioObjectUnknown) return -1;
+    @autoreleasepool {
+        if (!uid_utf8) return -50;
+        NSString *uid = [NSString stringWithUTF8String:uid_utf8];
+        AudioObjectID devID = find_device_id_by_uid(uid);
+        if (devID == kAudioObjectUnknown) return -1;
 
-    Float32 clamped = fmaxf(0.0f, fminf(1.0f, volume));
-    AudioObjectPropertyAddress vmvc = {
-        kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-        kAudioObjectPropertyScopeOutput,
-        kAudioObjectPropertyElementMain
-    };
-    if (AudioObjectHasProperty(devID, &vmvc)) {
-        Boolean settable = false;
-        if (AudioObjectIsPropertySettable(devID, &vmvc, &settable) == noErr && settable) {
-            return (int32_t)AudioObjectSetPropertyData(devID, &vmvc, 0, NULL, sizeof(clamped), &clamped);
+        Float32 clamped = fmaxf(0.0f, fminf(1.0f, volume));
+        AudioObjectPropertyAddress vmvc = {
+            kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            kAudioObjectPropertyScopeOutput,
+            kAudioObjectPropertyElementMain
+        };
+        if (AudioObjectHasProperty(devID, &vmvc)) {
+            Boolean settable = false;
+            if (AudioObjectIsPropertySettable(devID, &vmvc, &settable) == noErr && settable) {
+                return (int32_t)AudioObjectSetPropertyData(devID, &vmvc, 0, NULL, sizeof(clamped), &clamped);
+            }
         }
-    }
 
-    AudioObjectPropertyAddress mainAddr = {
-        kAudioDevicePropertyVolumeScalar,
-        kAudioObjectPropertyScopeOutput,
-        kAudioObjectPropertyElementMain
-    };
-    if (AudioObjectHasProperty(devID, &mainAddr)) {
-        Boolean settable = false;
-        if (AudioObjectIsPropertySettable(devID, &mainAddr, &settable) == noErr && settable) {
-            return (int32_t)AudioObjectSetPropertyData(devID, &mainAddr, 0, NULL, sizeof(clamped), &clamped);
-        }
-    }
-
-    OSStatus err = -1;
-    for (UInt32 ch = 1; ch <= 2; ch++) {
-        AudioObjectPropertyAddress chAddr = {
+        AudioObjectPropertyAddress mainAddr = {
             kAudioDevicePropertyVolumeScalar,
             kAudioObjectPropertyScopeOutput,
-            ch
+            kAudioObjectPropertyElementMain
         };
-        if (AudioObjectHasProperty(devID, &chAddr)) {
-            err = AudioObjectSetPropertyData(devID, &chAddr, 0, NULL, sizeof(clamped), &clamped);
+        if (AudioObjectHasProperty(devID, &mainAddr)) {
+            Boolean settable = false;
+            if (AudioObjectIsPropertySettable(devID, &mainAddr, &settable) == noErr && settable) {
+                return (int32_t)AudioObjectSetPropertyData(devID, &mainAddr, 0, NULL, sizeof(clamped), &clamped);
+            }
         }
+
+        OSStatus err = -1;
+        for (UInt32 ch = 1; ch <= 2; ch++) {
+            AudioObjectPropertyAddress chAddr = {
+                kAudioDevicePropertyVolumeScalar,
+                kAudioObjectPropertyScopeOutput,
+                ch
+            };
+            if (AudioObjectHasProperty(devID, &chAddr)) {
+                err = AudioObjectSetPropertyData(devID, &chAddr, 0, NULL, sizeof(clamped), &clamped);
+            }
+        }
+        return (int32_t)err;
     }
-    return (int32_t)err;
 }
 
 int32_t enoia_audio_set_device_mute(const char *uid_utf8, bool muted) {
-    if (!uid_utf8) return -50;
-    NSString *uid = [NSString stringWithUTF8String:uid_utf8];
-    AudioObjectID devID = find_device_id_by_uid(uid);
-    if (devID == kAudioObjectUnknown) return -1;
+    @autoreleasepool {
+        if (!uid_utf8) return -50;
+        NSString *uid = [NSString stringWithUTF8String:uid_utf8];
+        AudioObjectID devID = find_device_id_by_uid(uid);
+        if (devID == kAudioObjectUnknown) return -1;
 
-    UInt32 val = muted ? 1 : 0;
-    AudioObjectPropertyAddress addr = {
-        kAudioDevicePropertyMute,
-        kAudioObjectPropertyScopeOutput,
-        kAudioObjectPropertyElementMain
-    };
-    if (!AudioObjectHasProperty(devID, &addr)) return -1;
-    return (int32_t)AudioObjectSetPropertyData(devID, &addr, 0, NULL, sizeof(val), &val);
+        UInt32 val = muted ? 1 : 0;
+        AudioObjectPropertyAddress addr = {
+            kAudioDevicePropertyMute,
+            kAudioObjectPropertyScopeOutput,
+            kAudioObjectPropertyElementMain
+        };
+        if (!AudioObjectHasProperty(devID, &addr)) return -1;
+        return (int32_t)AudioObjectSetPropertyData(devID, &addr, 0, NULL, sizeof(val), &val);
+    }
 }
 
 char *enoia_audio_list_devices_json(void) {
@@ -458,6 +478,7 @@ char *enoia_audio_list_devices_json(void) {
                 @"isDefault": (devID == defaultID) ? @YES : @NO,
                 @"hardwareVolume": vol ?: [NSNull null],
                 @"isMuted": get_device_muted(devID) ? @YES : @NO,
+                @"canMute": device_can_mute(devID) ? @YES : @NO,
                 @"isHeadphones": device_is_headphones(devID) ? @YES : @NO,
             };
             [result addObject:entry];
@@ -472,52 +493,54 @@ char *enoia_audio_list_devices_json(void) {
 }
 
 bool enoia_audio_any_other_process_active(void) {
-    AudioObjectPropertyAddress addr = {
-        kAudioHardwarePropertyProcessObjectList,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    UInt32 size = 0;
-    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, NULL, &size) != noErr || size == 0) {
-        return false;
-    }
-    UInt32 count = size / sizeof(AudioObjectID);
-    AudioObjectID *procs = (AudioObjectID *)malloc(size);
-    if (!procs) return false;
-    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, procs) != noErr) {
+    @autoreleasepool {
+        AudioObjectPropertyAddress addr = {
+            kAudioHardwarePropertyProcessObjectList,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        UInt32 size = 0;
+        if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, NULL, &size) != noErr || size == 0) {
+            return false;
+        }
+        UInt32 count = size / sizeof(AudioObjectID);
+        AudioObjectID *procs = (AudioObjectID *)malloc(size);
+        if (!procs) return false;
+        if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, procs) != noErr) {
+            free(procs);
+            return false;
+        }
+
+        pid_t selfPid = getpid();
+        bool active = false;
+        for (UInt32 i = 0; i < count; i++) {
+            pid_t pid = 0;
+            UInt32 pidSize = sizeof(pid);
+            AudioObjectPropertyAddress pidAddr = {
+                kAudioProcessPropertyPID,
+                kAudioObjectPropertyScopeGlobal,
+                kAudioObjectPropertyElementMain
+            };
+            if (AudioObjectGetPropertyData(procs[i], &pidAddr, 0, NULL, &pidSize, &pid) != noErr) {
+                continue;
+            }
+            if (pid == selfPid) continue;
+
+            UInt32 runningOut = 0;
+            UInt32 runSize = sizeof(runningOut);
+            AudioObjectPropertyAddress runAddr = {
+                kAudioProcessPropertyIsRunningOutput,
+                kAudioObjectPropertyScopeGlobal,
+                kAudioObjectPropertyElementMain
+            };
+            if (AudioObjectGetPropertyData(procs[i], &runAddr, 0, NULL, &runSize, &runningOut) == noErr && runningOut != 0) {
+                active = true;
+                break;
+            }
+        }
         free(procs);
-        return false;
+        return active;
     }
-
-    pid_t selfPid = getpid();
-    bool active = false;
-    for (UInt32 i = 0; i < count; i++) {
-        pid_t pid = 0;
-        UInt32 pidSize = sizeof(pid);
-        AudioObjectPropertyAddress pidAddr = {
-            kAudioProcessPropertyPID,
-            kAudioObjectPropertyScopeGlobal,
-            kAudioObjectPropertyElementMain
-        };
-        if (AudioObjectGetPropertyData(procs[i], &pidAddr, 0, NULL, &pidSize, &pid) != noErr) {
-            continue;
-        }
-        if (pid == selfPid) continue;
-
-        UInt32 runningOut = 0;
-        UInt32 runSize = sizeof(runningOut);
-        AudioObjectPropertyAddress runAddr = {
-            kAudioProcessPropertyIsRunningOutput,
-            kAudioObjectPropertyScopeGlobal,
-            kAudioObjectPropertyElementMain
-        };
-        if (AudioObjectGetPropertyData(procs[i], &runAddr, 0, NULL, &runSize, &runningOut) == noErr && runningOut != 0) {
-            active = true;
-            break;
-        }
-    }
-    free(procs);
-    return active;
 }
 
 // -----------------------------------------------------------------------------
@@ -819,32 +842,34 @@ static AudioObjectID query_self_process_audio_object(void) {
 
 // The caller holds session_lock().
 static void stop_session_locked(void) {
-    unregister_session_listeners(gTargetDeviceID, gTapID);
+    @autoreleasepool {
+        unregister_session_listeners(gTargetDeviceID, gTapID);
 
-    // Stop Stage 1 (Tap) first so CATapMutedWhenTapped immediately restores dry system audio
-    if (gAggDeviceID != kAudioObjectUnknown && gIOProcID != NULL) {
-        AudioDeviceStop(gAggDeviceID, gIOProcID);
-        AudioDeviceDestroyIOProcID(gAggDeviceID, gIOProcID);
-        gIOProcID = NULL;
-    }
-    if (gAggDeviceID != kAudioObjectUnknown) {
-        AudioHardwareDestroyAggregateDevice(gAggDeviceID);
-        gAggDeviceID = kAudioObjectUnknown;
-    }
-    if (gTapID != kAudioObjectUnknown) {
-        AudioHardwareDestroyProcessTap(gTapID);
-        gTapID = kAudioObjectUnknown;
-    }
+        // Stop Stage 1 (Tap) first so CATapMutedWhenTapped immediately restores dry system audio
+        if (gAggDeviceID != kAudioObjectUnknown && gIOProcID != NULL) {
+            AudioDeviceStop(gAggDeviceID, gIOProcID);
+            AudioDeviceDestroyIOProcID(gAggDeviceID, gIOProcID);
+            gIOProcID = NULL;
+        }
+        if (gAggDeviceID != kAudioObjectUnknown) {
+            AudioHardwareDestroyAggregateDevice(gAggDeviceID);
+            gAggDeviceID = kAudioObjectUnknown;
+        }
+        if (gTapID != kAudioObjectUnknown) {
+            AudioHardwareDestroyProcessTap(gTapID);
+            gTapID = kAudioObjectUnknown;
+        }
 
-    // Stop & dispose Stage 2 (AUHAL Output Unit)
-    if (gOutputUnit != NULL) {
-        AudioOutputUnitStop(gOutputUnit);
-        AudioUnitUninitialize(gOutputUnit);
-        AudioComponentInstanceDispose(gOutputUnit);
-        gOutputUnit = NULL;
-    }
+        // Stop & dispose Stage 2 (AUHAL Output Unit)
+        if (gOutputUnit != NULL) {
+            AudioOutputUnitStop(gOutputUnit);
+            AudioUnitUninitialize(gOutputUnit);
+            AudioComponentInstanceDispose(gOutputUnit);
+            gOutputUnit = NULL;
+        }
 
-    gTargetDeviceID = kAudioObjectUnknown;
+        gTargetDeviceID = kAudioObjectUnknown;
+    }
 }
 
 // The caller holds session_lock().
@@ -1260,6 +1285,8 @@ static NSColor *page_background(int32_t theme) {
 @property (nonatomic, strong) id clickMonitor;
 @property (nonatomic, assign) BOOL showWhenLoaded;
 @property (nonatomic, assign) BOOL popoverAfterFullScreen;
+@property (nonatomic, assign) NSTimeInterval pageEndsSince; // see webViewWebContentProcessDidTerminate
+@property (nonatomic, assign) int pageEnds;
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, strong) NSMenu *trayMenu;
@@ -1326,6 +1353,19 @@ static EnoiaAppDelegate *gAppDelegate = nil;
         self.showWhenLoaded = NO;
         [self showPopover];
     }
+}
+
+// macOS may end the page's process (memory pressure, a crash); the window would stay blank. The page is loaded again and
+// asks for the whole state itself. If the process ends more than 3 times in a minute, "Reload Interface" is left to the user.
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    (void)webView;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (now - self.pageEndsSince > 60.0) {
+        self.pageEndsSince = now;
+        self.pageEnds = 0;
+    }
+    self.pageEnds += 1;
+    if (self.pageEnds <= 3) [self loadApp];
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
@@ -1913,14 +1953,16 @@ void enoia_ui_run(const char *app_title_utf8) {
 }
 
 void enoia_ui_eval_js(const char *js_utf8) {
-    if (!js_utf8) return;
-    NSString *js = [NSString stringWithUTF8String:js_utf8];
-    if (!js) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (gAppDelegate && gAppDelegate.webView) {
-            [gAppDelegate.webView evaluateJavaScript:js completionHandler:nil];
-        }
-    });
+    @autoreleasepool {
+        if (!js_utf8) return;
+        NSString *js = [NSString stringWithUTF8String:js_utf8];
+        if (!js) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (gAppDelegate && gAppDelegate.webView) {
+                [gAppDelegate.webView evaluateJavaScript:js completionHandler:nil];
+            }
+        });
+    }
 }
 
 void enoia_ui_set_theme(int32_t theme) {
@@ -1965,16 +2007,18 @@ void enoia_ui_set_window_size(double width, double height, double min_width, dou
 }
 
 void enoia_ui_update_tray(const char *tray_json_utf8) {
-    if (!tray_json_utf8) return;
-    NSString *json = [NSString stringWithUTF8String:tray_json_utf8];
-    if (!json) return;
-    NSData *data = [json dataUsingEncoding:NSUTF8StringEncoding];
-    NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-    if (![dict isKindOfClass:[NSDictionary class]]) return;
+    @autoreleasepool {
+        if (!tray_json_utf8) return;
+        NSString *json = [NSString stringWithUTF8String:tray_json_utf8];
+        if (!json) return;
+        NSData *data = [json dataUsingEncoding:NSUTF8StringEncoding];
+        NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![dict isKindOfClass:[NSDictionary class]]) return;
 
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (gAppDelegate) {
-            [gAppDelegate rebuildTrayMenu:dict];
-        }
-    });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (gAppDelegate) {
+                [gAppDelegate rebuildTrayMenu:dict];
+            }
+        });
+    }
 }

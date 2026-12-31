@@ -8,8 +8,8 @@ use crate::audio::{
 use crate::dsp::fft::ParkingAnalyzer;
 use crate::dsp::{spatial, spectrum_bin_frequencies, DspEngine};
 use crate::models::{
-    AdvancedGains, AppState, BandwidthUnit, BasicGains, ConnectionStatus, DeviceInfo, DevicePolicy,
-    EqMode, ParametricBand, Preset, TelemetrySnapshot,
+    default_expert_bands, limited_bands, AdvancedGains, AppState, BandwidthUnit, BasicGains, ConnectionStatus,
+    DeviceInfo, DevicePolicy, EqMode, ParametricBand, Preset, SelectedPresets, TelemetrySnapshot,
 };
 use crate::storage::{apply_preset_to_working, save_state};
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -106,6 +106,16 @@ enum IpcCmd {
     SetExpert {
         global: f64,
         bands: Vec<ParametricBand>,
+    },
+    /// Undo and redo: the values of all three modes and the presets they came from, as the page recorded them.
+    #[serde(rename_all = "camelCase")]
+    RestoreEq {
+        mode: EqMode,
+        basic: BasicGains,
+        advanced: AdvancedGains,
+        expert_global: f64,
+        expert_bands: Vec<ParametricBand>,
+        selected_preset_ids: SelectedPresets,
     },
     SelectPreset { id: String },
     SaveNewPreset { name: String },
@@ -522,42 +532,37 @@ impl AppRuntime {
             }
             IpcCmd::SetBasicGains { basic } => {
                 let mut st = self.state.write();
-                st.working_basic = BasicGains {
-                    bass: basic.bass.clamp(-24.0, 24.0),
-                    mid: basic.mid.clamp(-24.0, 24.0),
-                    treble: basic.treble.clamp(-24.0, 24.0),
-                };
+                st.working_basic = basic.limited(24.0);
                 save = true;
                 notify_dsp = true;
             }
             IpcCmd::SetAdvancedGains { advanced } => {
                 let mut st = self.state.write();
-                let mut bands = advanced.bands;
-                for b in bands.iter_mut() {
-                    *b = b.clamp(-24.0, 24.0);
-                }
-                st.working_advanced = AdvancedGains {
-                    global: advanced.global.clamp(-24.0, 24.0),
-                    bands,
-                };
+                st.working_advanced = advanced.limited(24.0);
                 save = true;
                 notify_dsp = true;
             }
             IpcCmd::SetExpert { global, bands } => {
                 let mut st = self.state.write();
                 st.working_expert_global = global.clamp(-24.0, 24.0);
-                st.working_expert_bands = bands
-                    .into_iter()
-                    .take(32)
-                    .map(|mut b| {
-                        b.frequency = b.frequency.clamp(20.0, 20000.0);
-                        b.gain = b.gain.clamp(-24.0, 24.0);
-                        b.bandwidth_oct = b.bandwidth_oct.clamp(0.05, 5.0);
-                        b
-                    })
-                    .collect();
+                st.working_expert_bands = limited_bands(bands);
                 save = true;
                 notify_dsp = true;
+            }
+            IpcCmd::RestoreEq { mode, basic, advanced, expert_global, expert_bands, selected_preset_ids } => {
+                {
+                    let mut st = self.state.write();
+                    st.active_mode = mode;
+                    st.working_basic = basic.limited(24.0);
+                    st.working_advanced = advanced.limited(24.0);
+                    st.working_expert_global = expert_global.clamp(-24.0, 24.0);
+                    st.working_expert_bands = limited_bands(expert_bands);
+                    st.selected_preset_ids = selected_preset_ids;
+                    forget_missing_presets(&mut st); // one of them may have been deleted since
+                }
+                save = true;
+                notify_dsp = true;
+                push_full = true;
             }
             IpcCmd::SelectPreset { id } => {
                 let ok = {
@@ -669,6 +674,7 @@ impl AppRuntime {
                     let mut st = self.state.write();
                     let before = st.presets.len();
                     st.presets.retain(|p| p.id != id || p.is_factory);
+                    forget_missing_presets(&mut st);
                     st.presets.len() < before
                 };
                 if removed {
@@ -679,22 +685,21 @@ impl AppRuntime {
             }
             IpcCmd::ImportPresetsJson { json } => {
                 if let Ok(items) = serde_json::from_str::<Vec<Preset>>(&json) {
-                    let mut count = 0usize;
-                    {
-                        let mut st = self.state.write();
-                        for mut p in items {
-                            p.is_factory = false;
-                            if !st.presets.iter().any(|x| x.id == p.id) {
-                                st.presets.push(p);
-                                count += 1;
-                            }
+                    let added = import_presets(&mut self.state.write(), items);
+                    match added.as_slice() {
+                        [] => self.notify_toast("No new presets found", "warn"),
+                        [(id, name)] => {
+                            // A single preset is used at once
+                            apply_preset_to_working(&mut self.state.write(), id);
+                            notify_dsp = true;
+                            self.notify_toast(&format!("Imported \"{name}\""), "ok");
                         }
+                        more => self.notify_toast(&format!("Imported {} presets", more.len()), "ok"),
                     }
                     save = true;
                     push_full = true;
-                    self.notify_toast(&format!("Imported {count} presets"), "ok");
                 } else {
-                    self.notify_toast("That file isn't a valid preset file. Choose another one.", "warn");
+                    self.notify_toast("That text isn't a valid preset", "warn");
                 }
             }
             IpcCmd::SelectDevice { uid } => {
@@ -801,6 +806,43 @@ impl AppRuntime {
                     self.push_full_snapshot_to_ui();
                 }
             }
+        }
+    }
+}
+
+/// Adds presets that come from outside the app: values limited to what the controls can show, new ids only.
+/// Returns id and name of those added.
+fn import_presets(st: &mut AppState, items: Vec<Preset>) -> Vec<(String, String)> {
+    let mut added = Vec::new();
+    for mut p in items {
+        if p.id.is_empty() || st.presets.iter().any(|x| x.id == p.id) {
+            continue;
+        }
+        let name: String = p.name.trim().chars().take(60).collect();
+        p.name = if name.is_empty() { "Imported EQ".to_string() } else { name };
+        p.is_factory = false;
+        p.basic = p.basic.limited(12.0);
+        p.advanced = p.advanced.limited(12.0);
+        p.expert_global = p.expert_global.clamp(-24.0, 24.0);
+        p.expert_bands = limited_bands(p.expert_bands);
+        p.expert_bands.truncate(24); // as many as the page lets the user add
+        if p.expert_bands.is_empty() {
+            p.expert_bands = default_expert_bands();
+        }
+        added.push((p.id.clone(), p.name.clone()));
+        st.presets.push(p);
+    }
+    added
+}
+
+/// Drops references to presets that no longer exist (selected in a mode, linked to a device).
+fn forget_missing_presets(st: &mut AppState) {
+    let presets = &st.presets;
+    let sel = &mut st.selected_preset_ids;
+    let linked = st.device_policies.values_mut().map(|p| &mut p.linked_preset_id);
+    for id in [&mut sel.basic, &mut sel.advanced, &mut sel.expert].into_iter().chain(linked) {
+        if id.as_ref().is_some_and(|i| !presets.iter().any(|p| &p.id == i)) {
+            *id = None;
         }
     }
 }
@@ -995,6 +1037,9 @@ mod tests {
         let bands: Vec<_> = (0..10).map(|_| 0.0).collect();
         let cases = vec![
             json!({"cmd": "init"}),
+            json!({"cmd": "restoreEq", "mode": "expert", "basic": {"bass": 1.0, "mid": 0.0, "treble": 0.0},
+                   "advanced": {"global": 0.0, "bands": bands}, "expertGlobal": -3.0, "expertBands": [band()],
+                   "selectedPresetIds": {"basic": null, "advanced": "x", "expert": null}}),
             json!({"cmd": "setEnabled", "enabled": true}),
             json!({"cmd": "setMode", "mode": "expert"}),
             json!({"cmd": "setTwoColumns", "enabled": true}),
@@ -1150,5 +1195,44 @@ mod tests {
         assert_eq!(p.theme, 2);
         // A null pointer must be ignored, before or after the runtime exists.
         enoia_rust_get_ui_prefs(std::ptr::null_mut());
+    }
+
+    #[test]
+    fn imported_presets_are_limited_and_get_no_known_id() {
+        let mut st = AppState { presets: crate::storage::factory_presets(), ..AppState::default() };
+        let known = st.presets[0].id.clone();
+        let mut loud = band();
+        loud["gain"] = json!(900.0);
+        loud["frequency"] = json!(1.0);
+        let make = |id: &str, name: &str, bands: Vec<serde_json::Value>| -> Preset {
+            serde_json::from_value(json!({"id": id, "name": name, "mode": "expert", "isFactory": true,
+                "basic": {"bass": 99.0, "mid": 0.0, "treble": 0.0},
+                "advanced": {"global": -99.0, "bands": vec![50.0; 10]}, "expertGlobal": 77.0, "expertBands": bands}))
+            .unwrap()
+        };
+        let items = vec![make(&known, "Known", vec![]), make("a", "  ", vec![loud; 40]), make("b", "B", vec![])];
+        let added = import_presets(&mut st, items);
+        assert_eq!(added, [("a".to_string(), "Imported EQ".to_string()), ("b".to_string(), "B".to_string())]);
+        let a = st.presets.iter().find(|p| p.id == "a").unwrap();
+        assert!(!a.is_factory);
+        assert_eq!((a.basic.bass, a.advanced.global, a.advanced.bands[3], a.expert_global), (12.0, -24.0, 12.0, 24.0));
+        assert_eq!((a.expert_bands.len(), a.expert_bands[0].gain, a.expert_bands[0].frequency), (24, 24.0, 20.0));
+        assert!(!st.presets.iter().find(|p| p.id == "b").unwrap().expert_bands.is_empty());
+    }
+
+    #[test]
+    fn missing_presets_are_forgotten_and_existing_ones_kept() {
+        let mut st = AppState { presets: crate::storage::factory_presets(), ..AppState::default() };
+        let known = st.presets[0].id.clone();
+        st.selected_preset_ids.basic = Some("gone".to_string());
+        st.selected_preset_ids.expert = Some(known.clone());
+        for (uid, id) in [("A", "gone".to_string()), ("B", known.clone())] {
+            st.device_policies.insert(uid.to_string(), DevicePolicy { linked_preset_id: Some(id), ..DevicePolicy::default() });
+        }
+        forget_missing_presets(&mut st);
+        assert_eq!(st.selected_preset_ids.basic, None);
+        assert_eq!(st.selected_preset_ids.expert, Some(known.clone()));
+        assert_eq!(st.device_policies["A"].linked_preset_id, None);
+        assert_eq!(st.device_policies["B"].linked_preset_id, Some(known));
     }
 }

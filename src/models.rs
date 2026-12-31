@@ -79,6 +79,13 @@ pub struct BasicGains {
     pub treble: f64,
 }
 
+impl BasicGains {
+    pub fn limited(self, max: f64) -> Self {
+        let f = |v: f64| v.clamp(-max, max);
+        Self { bass: f(self.bass), mid: f(self.mid), treble: f(self.treble) }
+    }
+}
+
 impl Default for BasicGains {
     fn default() -> Self {
         Self {
@@ -94,6 +101,13 @@ impl Default for BasicGains {
 pub struct AdvancedGains {
     pub global: f64,
     pub bands: [f64; 10],
+}
+
+impl AdvancedGains {
+    /// Limits the bands to `max`; the total gain always reaches 24 dB.
+    pub fn limited(self, max: f64) -> Self {
+        Self { global: self.global.clamp(-24.0, 24.0), bands: self.bands.map(|v| v.clamp(-max, max)) }
+    }
 }
 
 impl Default for AdvancedGains {
@@ -114,6 +128,20 @@ pub struct ParametricBand {
     pub bandwidth_oct: f64,
     pub filter_type: FilterType,
     pub bypass: bool,
+}
+
+/// At most 32 bands, every value inside its range.
+pub fn limited_bands(bands: Vec<ParametricBand>) -> Vec<ParametricBand> {
+    bands
+        .into_iter()
+        .take(32)
+        .map(|mut b| {
+            b.frequency = b.frequency.clamp(20.0, 20000.0);
+            b.gain = b.gain.clamp(-24.0, 24.0);
+            b.bandwidth_oct = b.bandwidth_oct.clamp(0.05, 5.0);
+            b
+        })
+        .collect()
 }
 
 impl ParametricBand {
@@ -170,6 +198,9 @@ pub struct DeviceInfo {
     pub is_default: bool,
     pub hardware_volume: Option<f32>,
     pub is_muted: bool,
+    /// The device has a mute switch that apps can set. Many HDMI and Bluetooth outputs have none.
+    #[serde(default)]
+    pub can_mute: bool,
     /// Headphones or earphones (stream terminal type, data source, or Bluetooth); everything else counts as speakers.
     #[serde(default)]
     pub is_headphones: bool,
