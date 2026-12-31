@@ -1431,19 +1431,25 @@ mod tests {
             );
         });
 
-        // 1. Wait through >4 silent checks while never having seen non-zero audio
-        std::thread::sleep(Duration::from_millis(480));
+        // 1. Wait through >4 silent checks while never having seen non-zero audio. A busy machine runs them late, so
+        // this waits for the banner itself and not for a fixed time.
+        let saw_banner = || {
+            notifier
+                .statuses
+                .lock()
+                .iter()
+                .any(|s| matches!(s, ConnectionStatus::PermissionRequired { .. }))
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !saw_banner() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(
             backend.stop_calls.load(Ordering::SeqCst),
             0,
             "silent audio must never stop the active tap session"
         );
-        let saw_perm = notifier
-            .statuses
-            .lock()
-            .iter()
-            .any(|s| matches!(s, ConnectionStatus::PermissionRequired { .. }));
-        assert!(saw_perm, "expected non-destructive PermissionRequired banner before any non-zero audio");
+        assert!(saw_banner(), "expected non-destructive PermissionRequired banner before any non-zero audio");
 
         // 2. Now emit non-zero audio briefly so permission is confirmed, then pause back to silence
         emit_non_zero.store(true, Ordering::Relaxed);
