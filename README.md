@@ -53,7 +53,7 @@ cargo test
 ```
 `scripts/make_dmg.sh` builds the app, verifies it and writes `dist/Enoia-EQ-<version>.dmg` without opening any window.
 
-Icon: `assets/icon/AppIcon.iconset` holds the ten PNG files, and `build_app.sh` turns them into `AppIcon.icns` with `iconutil`. After a change to the icon, run `python3 scripts/generate_icon.py` by hand (needs Pillow).
+Icon: `assets/icon/AppIcon.iconset` holds the ten PNG files, and `build_app.sh` turns them into `AppIcon.icns` with `iconutil`. After a logo change, run `python3 scripts/generate_icon.py` by hand (needs Pillow).
 
 ## Licence
 Enoia EQ is free software under the GNU General Public License, version 3 (file `LICENSE`). Third-party code, fonts and icons, with their licences and the changes made, are listed in `THIRD-PARTY.txt`; the texts of the LGPL-2.1 and Apache-2.0 licences are in `LICENSES/`.
