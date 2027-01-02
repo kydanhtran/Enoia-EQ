@@ -90,6 +90,7 @@ enum IpcCmd {
     SetTwoColumns { enabled: bool },
     SetPeakLimiter { enabled: bool },
     SetAutoGain { enabled: bool },
+    SetBefore { enabled: bool },
     SetSpatial { enabled: bool, space: String, amount: f64 },
     SetClearVoice { level: String },
     SetNightMode { level: String },
@@ -468,6 +469,10 @@ impl AppRuntime {
             IpcCmd::SetPeakLimiter { enabled } => {
                 self.state.write().peak_limiter = enabled;
                 save = true;
+                notify_dsp = true;
+            }
+            IpcCmd::SetBefore { enabled } => {
+                self.state.write().eq_before = enabled;
                 notify_dsp = true;
             }
             IpcCmd::SetAutoGain { enabled } => {
@@ -912,14 +917,12 @@ fn forget_missing_presets(st: &mut AppState) {
 /// Window content size and minimum content size, in points.
 fn window_spec(mode: EqMode, wide: bool) -> (f64, f64, f64, f64) {
     let (h, min_h) = match (mode, wide) {
-        (EqMode::Basic, false) => (360.0, 360.0),
-        (EqMode::Basic, true) => (500.0, 480.0),
-        (EqMode::Advanced, false) => (480.0, 440.0),
-        (EqMode::Advanced, true) => (560.0, 480.0),
-        (EqMode::Expert, false) => (620.0, 560.0),
-        (EqMode::Expert, true) => (640.0, 560.0),
+        (_, true) => (600.0, 560.0), // the size the design system draws it at
+        (EqMode::Basic, false) => (396.0, 396.0),
+        (EqMode::Advanced, false) => (488.0, 440.0),
+        (EqMode::Expert, false) => (624.0, 560.0),
     };
-    (if wide { 800.0 } else { 416.0 }, h, 416.0, min_h)
+    (if wide { 960.0 } else { 416.0 }, h, 416.0, min_h)
 }
 
 const THEMES: [&str; 3] = ["light", "dark", "auto"];
@@ -1110,6 +1113,7 @@ mod tests {
             json!({"cmd": "setTwoColumns", "enabled": true}),
             json!({"cmd": "setPeakLimiter", "enabled": false}),
             json!({"cmd": "setAutoGain", "enabled": true}),
+            json!({"cmd": "setBefore", "enabled": true}),
             json!({"cmd": "setPreamp", "db": -3.5}),
             json!({"cmd": "setBalance", "balance": 0.25}),
             json!({"cmd": "setSpectrumEnabled", "enabled": true}),

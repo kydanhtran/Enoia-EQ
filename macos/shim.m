@@ -1914,10 +1914,10 @@ static NSBezierPath *enoia_logo_path(void) {
 - (void)setupWindow {
     NSRect screen = [NSScreen mainScreen] ? [NSScreen mainScreen].visibleFrame : NSMakeRect(0, 0, 1280, 800);
     CGFloat w = 416.0;
-    CGFloat h = 480.0;
+    CGFloat h = 488.0;
     NSRect rect = NSMakeRect(NSMidX(screen) - w * 0.5, NSMidY(screen) - h * 0.5, w, h);
     self.contentSize = NSMakeSize(w, h);
-    self.contentMin = NSMakeSize(416.0, 360.0);
+    self.contentMin = NSMakeSize(416.0, 396.0);
 
     self.window = [[NSWindow alloc] initWithContentRect:rect
                                               styleMask:(NSWindowStyleMaskTitled |
@@ -1928,7 +1928,7 @@ static NSBezierPath *enoia_logo_path(void) {
                                                   defer:NO];
     self.window.title = self.appTitle ?: @"Enoia EQ";
     self.window.titleVisibility = NSWindowTitleHidden; // the page has the name; the title stays for VoiceOver and the Window menu
-    self.window.contentMinSize = NSMakeSize(416.0, 360.0);
+    self.window.contentMinSize = NSMakeSize(416.0, 396.0);
     self.window.delegate = self;
     self.window.releasedWhenClosed = NO;
     self.mainWindow = self.window;

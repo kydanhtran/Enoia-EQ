@@ -131,7 +131,7 @@
 
   function fmtDbShort(v) {
     const r = Math.abs(v) < 0.05 ? 0 : v;
-    return `${r > 0 ? "+" : ""}${r.toFixed(1)}`.replace("-", "\u2212");
+    return `${r > 0 ? "+" : ""}${Number(r.toFixed(1))}`.replace("-", "\u2212");
   }
   const fmtDbUnit = (v) => `${fmtDbShort(v)} dB`;
   function fmtHz(f) {
@@ -369,6 +369,7 @@
     if (e.key === "Escape" && menus.length) { e.preventDefault(); closeTop(true); }
   });
   document.addEventListener("keydown", (e) => { // page menus, fields and dialogs handle Escape first
+    if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing && !$("#settings").hidden && !dialogOpen()) { e.preventDefault(); closeSettings(); return; }
     if (e.key !== "Escape" || e.defaultPrevented || e.repeat || e.isComposing || !store.state?.popoverMode || dialogOpen()) return;
     e.preventDefault();
     postIpc("hidePopover");
@@ -410,7 +411,7 @@
         if (it.checked) b.insertAdjacentHTML("beforeend", icon("i-check", "e-push"));
         b.addEventListener("click", () => {
           if (it.disabled) return;
-          if (o.stay) closeTop(true); else closeMenus(true); // stay: only this list closes, its panel stays open
+          closeMenus(true);
           pick(it);
         });
         gd.appendChild(b);
@@ -572,7 +573,7 @@
   })();
   document.addEventListener("keydown", (e) => {
     if (!(e.metaKey || e.ctrlKey) || e.altKey || e.key.toLowerCase() !== "z") return;
-    if (e.target.matches?.("input, textarea") || dialogOpen()) return; // text fields have their own undo
+    if (e.target.matches?.("input, textarea") || dialogOpen() || !$("#settings").hidden) return; // text fields have their own undo
     e.preventDefault();
     if (e.shiftKey) history.redo(); else history.undo();
   });
@@ -646,7 +647,7 @@
     const conn = store.connection;
     let text = "Reconnecting…", st = "busy", perm = false;
     if (conn) {
-      if (conn.kind === "connected") { text = fmtKhz(conn.sampleRate); st = "live"; }
+      if (conn.kind === "connected") { text = ""; st = "live"; }
       else if (conn.kind === "bypassed") { text = "Off"; st = "idle"; }
       else if (conn.kind === "permissionRequired") { text = "Needs access"; st = "warn"; perm = true; }
       else if (conn.kind === "noOutputDevice") { text = "No output"; st = "warn"; }
@@ -654,6 +655,8 @@
     }
     const b = $("#status");
     b.dataset.state = st;
+    b.hidden = !text;
+    setText($("#rateTxt"), conn?.kind === "connected" ? fmtKhz(conn.sampleRate) : text);
     setText($("#statusText"), text);
     b.setAttribute("aria-label", `Status: ${text}. Click to reconnect`);
     $("#banner").hidden = !perm;
@@ -1109,7 +1112,9 @@
   // =========================================================================
   // ADVANCED
   // =========================================================================
+  const unitMq = matchMedia("(min-width: 900px)"); // room for "dB" above each slider
   const advRefs = [];
+  unitMq.addEventListener("change", () => advRefs.forEach((r) => r.field.sync()));
   const advSender = frameSender(() => store.state && postIpc("setAdvancedGains", { advanced: store.state.workingAdvanced }));
   (function buildAdvanced() {
     const host = $("#v-adv");
@@ -1148,7 +1153,7 @@
         postIpc("setAdvancedGains", { advanced: store.state.workingAdvanced });
       };
       const field = bindField(input, {
-        show: () => (store.twoCols ? fmtDbUnit : fmtDbShort)(store.state?.workingAdvanced?.bands?.[i] ?? 0),
+        show: () => (unitMq.matches ? fmtDbUnit : fmtDbShort)(store.state?.workingAdvanced?.bands?.[i] ?? 0),
         edit: () => (store.state?.workingAdvanced?.bands?.[i] ?? 0).toFixed(1),
         commit: (raw) => commitNum(parseNum(raw)),
         step: (d) => commitNum((store.state?.workingAdvanced?.bands?.[i] ?? 0) + d * 0.5),
@@ -1491,7 +1496,7 @@
       const s = store.state;
       if (!s) return "";
       const { global, bands } = curve(s);
-      return `${s.activeMode}|${W}x${H}x${dpr}|${document.documentElement.dataset.theme}|${store.activeBandIdx}|${store.sampleRate}|${global}|${s.masterPreampDb}|` +
+      return `${s.activeMode}|${s.eqBefore}|${W}x${H}x${dpr}|${document.documentElement.dataset.theme}|${store.activeBandIdx}|${store.sampleRate}|${global}|${s.masterPreampDb}|` +
         bands.map((b) => `${b.filterType},${b.frequency},${b.gain},${b.bandwidthOct},${b.bypass ? 1 : 0}`).join(";");
     }
 
@@ -1544,7 +1549,7 @@
       });
       ctx.lineWidth = 1;
       if (picked) { ctx.strokeStyle = colors.pick; ctx.stroke(picked); }
-      ctx.strokeStyle = colors.total;
+      ctx.strokeStyle = s.eqBefore ? colors.before : colors.total; // not heard at the moment
       ctx.lineJoin = "round";
       ctx.beginPath();
       for (let i = 0; i <= t.n; i++) {
@@ -1769,7 +1774,7 @@
     const s = store.state;
     if (s) postIpc("setSpatial", { enabled: spatialOn(s), space: spatialSpace(s), amount: spatialAmount(s) });
   });
-  let spApi = null; // the Amount slider of the open options panel
+  let spApi = null; // the Amount slider in Settings
   const OPT = {
     spatial: {
       get: spatialOn,
@@ -1786,6 +1791,10 @@
     compare: {
       get: (s) => s.spectrumDiff,
       toggle(s) { s.spectrumDiff = !s.spectrumDiff; postIpc("setSpectrumDiff", { enabled: s.spectrumDiff }); graph.clearSpectrum(); graph.requestSpectrum(); },
+    },
+    after: { // Before is the sound without the EQ; the effects, volume and limiter stay. Never stored
+      get: (s) => !s.eqBefore,
+      toggle(s) { s.eqBefore = !s.eqBefore; postIpc("setBefore", { enabled: s.eqBefore }); graph.requestStatic(); },
     },
     autogain: {
       get: (s) => s.autoGainCompensate,
@@ -1819,7 +1828,7 @@
     voice: { get: (s) => level(s.clearVoice), set(s, v) { s.clearVoice = v; postIpc("setClearVoice", { level: v }); } },
     night: { get: (s) => level(s.nightMode), set(s, v) { s.nightMode = v; postIpc("setNightMode", { level: v }); } },
     bw: { get: (s) => s.bandwidthUnit, set(s, v) { s.bandwidthUnit = v; postIpc("setBandwidthUnit", { unit: v }); strips.forEach((_, i) => syncStrip(i)); } },
-    page: { get: () => optPage, set(_, v) { showOptPage(v); } },
+    page: { get: () => ($("#setFind").value.trim() ? null : optPage), set(_, v) { showOptPage(v); } },
     theme: { get: () => themePref(), set(s, v) { s.theme = v; postIpc("setTheme", { theme: v }); renderTheme(); } },
   };
   window.__enoiaOnLoginItem = (p) => {
@@ -1830,19 +1839,18 @@
     else if (asked && login.status === "on" && login.external) showToast("Turned on. The external drive must be connected at login");
     optSync();
   };
-  const setHelp = (id, text) => { const l = $("#" + id); if (l) { l.parentElement.title = text; setText($(`#${id}-d`), text); } };
+  const setHelp = (id, text) => setText($(`#${id}-d`), text);
   const LOGIN_HELP = {
-    normal: "Starts when you log in, without showing a window.",
-    external: "Starts when you log in. The app is on an external drive, so the drive must be connected first.",
-    approval: "macOS is blocking it. Turn on the switch to open Login Items in System Settings.",
-    unavailable: "Only available when running from Enoia EQ.app.",
+    normal: "Without showing a window",
+    external: "The external drive must be connected first",
+    approval: "Blocked by macOS. Turn on to open System Settings",
+    unavailable: "Only when running from Enoia EQ.app",
   };
   function optSync() {
     const s = store.state;
     if (!s) return;
     const hasDev = !!getActiveDevice();
     const off = { autopick: !hasDev, login: login.busy || !login.status || login.status === "unavailable", ontop: !!s.popoverMode };
-    setHelp("o-top", s.popoverMode ? "The drop-down window is already on top while open." : "Keeps the window above other windows.");
     setHelp("o-login", LOGIN_HELP[login.status === "approval" ? "approval" : login.status === "unavailable" ? "unavailable" : login.external ? "external" : "normal"]);
     $$("[data-opt]").forEach((b) => {
       const o = OPT[b.dataset.opt];
@@ -1854,10 +1862,6 @@
       const on = b.dataset.v === OPTSEG[g.dataset.optseg].get(s);
       b.setAttribute("aria-pressed", String(on));
     }));
-    const spb = $("#spBtn"); // the same state as the switch on the Spatial page
-    const spOn = spatialOn(s);
-    spb.setAttribute("aria-pressed", String(spOn));
-    spb.title = spOn ? `Spatial Audio: on, ${SPACES.find(([id]) => id === spatialSpace(s))[1]}` : "Spatial Audio: off";
     const sp = $("#spaceTxt");
     if (sp) setText(sp, SPACES.find(([id]) => id === spatialSpace(s))[1]);
     if (spApi && !spApi.dragging()) {
@@ -1896,124 +1900,127 @@
       });
     });
   }
-  optBind(document);
-  $("#spBtn").addEventListener("click", () => {
-    if (!store.state) return;
-    OPT.spatial.toggle(store.state);
-    optSync();
-  });
-
-  const meters = { in: $('[data-meter="in"]'), out: $('[data-meter="out"]'), gr: $('[data-meter="gr"]') };
-
-  function optionsPanel() {
-    const m = el("div", "sheet opts grow");
-    m.setAttribute("role", "dialog");
-    m.setAttribute("aria-label", "Settings");
-    // one .s-set for each choice: its name and one control at the right
-    const set = (id, text, help, control) => `<div class="s-set"><div${help ? ` title="${help}"` : ""}><span id="${id}">${text}</span>${help ? `<span class="vh" id="${id}-d">${help}</span>` : ""}</div>${control}</div>`;
-    const sw = (k, id, desc) => `<button type="button" class="e-switch" role="switch" aria-checked="false" aria-labelledby="${id}"${desc ? ` aria-describedby="${id}-d"` : ""} data-opt="${k}"></button>`;
+  // Settings: the system's Settings layout over the whole window. Built once.
+  const settings = $("#settings");
+  (function buildSettings() {
+    // one .s-set for each choice: its name and one control at the right, a line below only where the name can be misread
+    const set = (id, text, help, control) => `<div class="s-set"><div><h2 id="${id}">${text}</h2>${help ? `<p class="soft" id="${id}-d">${help}</p>` : ""}</div>${control}</div>`;
+    const by = (id, desc) => `aria-labelledby="${id}"${desc ? ` aria-describedby="${id}-d"` : ""}`;
+    const sw = (k, id, desc) => `<button type="button" class="e-switch" role="switch" aria-checked="false" ${by(id, desc)} data-opt="${k}"></button>`;
     const seg = (key, aria, items) => `<span class="e-seg" role="group" ${aria} data-optseg="${key}">` +
       items.map(([v, t]) => `<button type="button" aria-pressed="false" data-v="${v}">${t}</button>`).join("") + `</span>`;
-    const list = (id, by, txt) => `<button type="button" class="e-button" id="${id}" aria-haspopup="menu" aria-expanded="false" aria-labelledby="${by} ${txt}" aria-describedby="${by}-d"><span class="txt" id="${txt}"></span>${icon("i-chev", "mark")}</button>`;
+    const list = (id, name, txt) => `<button type="button" class="e-button" id="${id}" aria-haspopup="menu" aria-expanded="false" aria-labelledby="${name} ${txt}"><span class="txt" id="${txt}"></span>${icon("i-chev", "mark")}</button>`;
+    const page = (v, t, rows) => `<div data-page="${v}"><h1>${t}</h1><div class="e-card">${rows.join("")}</div></div>`;
     const LEVELS = [["off", "Off"], ["low", "Low"], ["high", "High"]];
-    m.innerHTML =
-      `<div class="pages">${seg("page", 'aria-label="Settings pages"', [["audio", "Audio"], ["spatial", "Effects"], ["app", "App"]])}</div>` +
-      `<div data-page="audio">` +
-      set("o-auto", "Auto-select when connected", "Lets macOS use this device as the output when it connects.", sw("autopick", "o-auto", 1)) +
-      set("o-link", "Preset for this device", "Applies this preset whenever this device is connected.", list("linkBtn", "o-link", "linkTxt")) +
-      set("o-lim", "Limiter", "Keeps peaks below 0 dB.", sw("limiter", "o-lim", 1)) +
-      set("o-spec", "Spectrum", "", sw("spectrum", "o-spec")) +
-      set("o-cmp", "Before and after", "Shows the spectrum before the EQ too.", sw("compare", "o-cmp", 1)) +
-      set("o-bw", "Bandwidth in Expert", "", seg("bw", 'aria-labelledby="o-bw"', [["octaves", "Oct"], ["q", "Q"]])) +
-      set("o-rec", "Connection", "", `<button type="button" class="e-button" id="reconnect">Reconnect</button>`) +
-      `</div>` +
-      `<div data-page="spatial" hidden>` +
-      set("o-sp", "Spatial Audio", "Places the music in a room in front of you. Best with headphones; on speakers it only adds the room.", sw("spatial", "o-sp", 1)) +
-      set("o-space", "Space", "Surround adds virtual speakers beside, behind and above you. They need headphones; on speakers you only hear the room.", list("spaceBtn", "o-space", "spaceTxt")) +
-      set("o-amt", "Amount", "How much of the room you hear. Double-click for the default.", `<span id="spAmt"></span><output class="n" id="spAmtVal" for="spAmt"></output>`) +
-      set("o-voice", "Clear voice", "Brings speech in films and podcasts forward. Works on speakers and headphones, also with Spatial Audio off.", seg("voice", 'aria-labelledby="o-voice" aria-describedby="o-voice-d"', LEVELS)) +
-      set("o-night", "Night mode", "Raises quiet passages and lowers loud ones, for films at a low volume.", seg("night", 'aria-labelledby="o-night" aria-describedby="o-night-d"', LEVELS)) +
-      `<p class="soft">Effects are remembered for each output device.</p>` +
-      `</div>` +
-      `<div data-page="app" hidden>` +
-      set("o-theme", "Theme", "Auto follows the light or dark setting of macOS.", seg("theme", 'aria-labelledby="o-theme" aria-describedby="o-theme-d"', [["auto", "Auto"], ["light", "Light"], ["dark", "Dark"]])) +
-      set("o-pop", "Drop-down window", "Opens right below the menu bar icon. Click outside it or press Esc to close.", sw("popover", "o-pop", 1)) +
-      set("o-top", "Always on top", "Keeps the window above other windows.", sw("ontop", "o-top", 1)) +
-      set("o-wide", "Wide window", "Makes the window 800 wide instead of 416.", sw("wide", "o-wide", 1)) +
-      set("o-login", "Open at login", LOGIN_HELP.normal, sw("login", "o-login", 1)) +
-      `</div>`;
-    return m;
-  }
-  const OPT_PLACE = { width: 336, alignEnd: true };
+    settings.innerHTML =
+      `<header class="e-bar"><h2>Settings</h2><button type="button" class="e-icon e-push" id="setClose" title="Close" aria-label="Close">${icon("i-close", "mark")}</button></header>` +
+      `<div class="s-two"><nav class="s-side e-col" aria-label="Settings">` +
+      `<label class="e-field">${icon("i-search")}<input id="setFind" type="text" aria-label="Search settings" placeholder="Search settings" autocomplete="off" spellcheck="false"></label>` +
+      `<div class="pages" data-optseg="page">` +
+      [["audio", "Audio", "i-volume"], ["spatial", "Effects", "i-spatial"], ["app", "App", "i-gear"]].map(([v, t, i]) => `<button type="button" class="e-item" aria-pressed="false" data-v="${v}">${icon(i)}${t}</button>`).join("") +
+      `</div></nav><div class="set-main"><div class="set-pages">` +
+      page("audio", "Audio", [
+        set("o-auto", "Auto-select when connected", "", sw("autopick", "o-auto")),
+        set("o-link", "Preset for this device", "", list("linkBtn", "o-link", "linkTxt")),
+        set("o-lim", "Limiter", "Keeps peaks below 0 dB", sw("limiter", "o-lim", 1)),
+        set("o-again", "Auto gain", "Makes up for EQ boosts", sw("autogain", "o-again", 1)),
+        set("o-spec", "Spectrum", "", sw("spectrum", "o-spec")),
+        set("o-cmp", "Spectrum before the EQ", "A thin line in the picture", sw("compare", "o-cmp", 1)),
+        set("o-bw", "Bandwidth", "Unit in Expert", seg("bw", by("o-bw", 1), [["octaves", "Oct"], ["q", "Q"]])),
+        set("o-lev", "Levels", "", `<span class="soft n" id="levelsTxt">\u2212∞ dB</span>`),
+        set("o-rec", "Connection", "", `<span class="soft n" id="rateTxt"></span><button type="button" class="e-button" id="reconnect">Reconnect</button>`),
+      ]) +
+      page("spatial", "Effects", [
+        set("o-sp", "Spatial Audio", "Best with headphones", sw("spatial", "o-sp", 1)),
+        set("o-space", "Space", "Surround needs headphones", list("spaceBtn", "o-space", "spaceTxt")),
+        set("o-amt", "Amount", "", `<span id="spAmt"></span><output class="n" id="spAmtVal" for="spAmt"></output>`),
+        set("o-voice", "Clear voice", "Brings speech forward", seg("voice", by("o-voice", 1), LEVELS)),
+        set("o-night", "Night mode", "Evens out loud and quiet", seg("night", by("o-night", 1), LEVELS)),
+      ]) +
+      page("app", "App", [
+        set("o-theme", "Theme", "", seg("theme", by("o-theme"), [["auto", "System"], ["light", "Light"], ["dark", "Dark"]])),
+        set("o-pop", "Drop-down window", "Opens below the menu bar icon", sw("popover", "o-pop", 1)),
+        set("o-top", "Always on top", "", sw("ontop", "o-top")),
+        set("o-wide", "Wide window", "", sw("wide", "o-wide")),
+        set("o-login", "Open at login", LOGIN_HELP.normal, sw("login", "o-login", 1)),
+      ]) +
+      `<p class="soft" id="setNote"></p></div></div></div>`;
+  })();
+  optBind(document);
+
   function showOptPage(v) {
-    const m = $(".opts");
-    if (!m) return;
-    const nested = menus[menus.length - 1]?.m !== m;
-    while (menus.length && menus[menus.length - 1].m !== m) closeTop(false); // a list opened from the old page
     optPage = v;
-    $$("[data-page]", m).forEach((p) => { p.hidden = p.dataset.page !== v; });
+    $("#setFind").value = "";
+    findSettings();
     if (v === "app") postIpc("getLoginItem"); // ask macOS only when the page is shown; no timer
-    m.style.maxHeight = ""; // placeMenu measures the new page; the old limit would make it scroll
-    placeMenu(m, $("#optBtn"), OPT_PLACE);
-    if (nested) $(`[data-optseg="page"] [data-v="${v}"]`, m)?.focus({ preventScroll: true });
   }
-  function openOptions() {
-    const trg = $("#optBtn");
-    if (trg.getAttribute("aria-expanded") === "true") { closeMenus(true); return; }
-    optPage = "audio";
-    const m = optionsPanel();
-    openMenuEl(trg, m, { ...OPT_PLACE, onClose() { spApi = null; } });
-    optBind(m);
-    spApi = initSlider($("#spAmt", m), {
-      min: 0, max: 100, origin: 0, def: 50, kstep: 5, out: true,
-      label: "Amount", quantize: Math.round, text: (v) => String(Math.round(v)),
-      // a push during the drag only writes the local value back; the sender sends it at most once per frame
-      reapply(v) { if (store.state) { store.state.spatialAmount = v; spatialSender.schedule(); } },
-      onInput(v, commit) {
-        setText($("#spAmtVal"), String(Math.round(v)));
-        if (!store.state) return;
-        store.state.spatialAmount = v;
-        if (commit) spatialSender.now(); else spatialSender.schedule();
-      },
+  // Words in the search field look through all pages; an empty field shows the picked page.
+  function findSettings() {
+    const q = $("#setFind").value.trim().toLowerCase();
+    let any = false;
+    $$("[data-page]", settings).forEach((p) => {
+      let hit = false;
+      $$(".s-set", p).forEach((n) => { n.hidden = !!q && !$("div", n).textContent.toLowerCase().includes(q); hit = hit || !n.hidden; });
+      p.hidden = q ? !hit : p.dataset.page !== optPage;
+      any = any || !p.hidden;
     });
+    setText($("#setNote"), !any ? "Nothing found. Try another word." : !q && optPage === "spatial" ? "Kept for each output device" : "Saved as you change it");
+    optSync(); // no page is picked while searching
+  }
+  function closeSettings() {
+    closeMenus(false);
+    settings.hidden = true;
+    $("#shell").inert = false;
+    $("#optBtn").focus({ preventScroll: true });
+  }
+  $("#optBtn").addEventListener("click", () => {
+    if (!store.state) return;
+    closeMenus(false);
+    settings.hidden = false;
+    $("#shell").inert = true;
+    showOptPage("audio");
     optSync();
-    $("#reconnect", m).addEventListener("click", () => { closeMenus(true); postIpc("reconnect"); });
-    const spBtn = $("#spaceBtn", m);
-    menuTrigger(spBtn, () => {
+    $('[data-optseg="page"] button', settings).focus({ preventScroll: true });
+  });
+  $("#setClose").addEventListener("click", closeSettings);
+  $("#setFind").addEventListener("input", findSettings);
+  $("#reconnect").addEventListener("click", () => postIpc("reconnect"));
+  spApi = initSlider($("#spAmt"), {
+    min: 0, max: 100, origin: 0, def: 50, kstep: 5, out: true,
+    label: "Amount", quantize: Math.round, text: (v) => String(Math.round(v)),
+    // a push during the drag only writes the local value back; the sender sends it at most once per frame
+    reapply(v) { if (store.state) { store.state.spatialAmount = v; spatialSender.schedule(); } },
+    onInput(v, commit) {
+      setText($("#spAmtVal"), String(Math.round(v)));
       if (!store.state) return;
-      const cur = spatialSpace(store.state);
-      menuList(spBtn, [{ items: SPACES.map(([id, t]) => ({ id, t, checked: id === cur })) }], (it) => {
-        store.state.spatialSpace = it.id;
-        spatialSender.now();
-        optSync();
-      }, { label: "Space", keep: true, stay: true });
-    });
-    const link = $("#linkBtn", m);
-    menuTrigger(link, () => {
-      const dev = getActiveDevice();
-      if (!dev || !store.state) return;
-      const cur = getDevicePolicy(dev).linkedPresetId || "__none__";
-      const all = store.state.presets || [];
-      const groups = [
-        { items: [{ id: "__none__", t: "None", checked: cur === "__none__" }] },
-        { label: "All presets", items: all.map((p) => ({ id: p.id, t: p.name, meta: p.mode, checked: p.id === cur })) },
-      ];
-      menuList(link, groups, (it) => policyPost({ linkedPresetId: it.id === "__none__" ? null : it.id }), { label: "Preset for this device", keep: true });
-    });
-    m.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && menus[menus.length - 1]?.m === m) { e.preventDefault(); e.stopPropagation(); closeTop(true); }
-    });
-    $("[data-optseg=page] button", m).focus();
-  }
-  $("#optBtn").addEventListener("click", openOptions);
-  $("#optBtn").addEventListener("keydown", (e) => {
-    if (e.key === "ArrowDown" && $("#optBtn").getAttribute("aria-expanded") !== "true") { e.preventDefault(); openOptions(); }
+      store.state.spatialAmount = v;
+      if (commit) spatialSender.now(); else spatialSender.schedule();
+    },
+  });
+  menuTrigger($("#spaceBtn"), () => {
+    if (!store.state) return;
+    const cur = spatialSpace(store.state);
+    menuList($("#spaceBtn"), [{ items: SPACES.map(([id, t]) => ({ id, t, checked: id === cur })) }], (it) => {
+      store.state.spatialSpace = it.id;
+      spatialSender.now();
+      optSync();
+    }, { label: "Space", alignEnd: true });
+  });
+  menuTrigger($("#linkBtn"), () => {
+    const dev = getActiveDevice();
+    if (!dev || !store.state) return;
+    const cur = getDevicePolicy(dev).linkedPresetId || "__none__";
+    const groups = [
+      { items: [{ id: "__none__", t: "None", checked: cur === "__none__" }] },
+      { label: "All presets", items: (store.state.presets || []).map((p) => ({ id: p.id, t: p.name, meta: p.mode, checked: p.id === cur })) },
+    ];
+    menuList($("#linkBtn"), groups, (it) => { policyPost({ linkedPresetId: it.id === "__none__" ? null : it.id }); optSync(); }, { label: "Preset for this device", alignEnd: true });
   });
 
   // The layout follows the window width through CSS (720 px); the switch only mirrors it.
   const wideMq = matchMedia("(min-width: 720px)");
   store.twoCols = wideMq.matches;
-  wideMq.addEventListener("change", () => { store.twoCols = wideMq.matches; optSync(); advRefs.forEach((r) => r.field.sync()); });
+  wideMq.addEventListener("change", () => { store.twoCols = wideMq.matches; optSync(); });
 
   // =========================================================================
   // RENDER
@@ -2056,9 +2063,8 @@
     if (!silent && performance.now() - heldAt < 250) return;
     if (silent) held = now;
     const fmt = (v) => (v > -85 ? v.toFixed(1) : "\u2212∞").replace("-", "\u2212");
-    setText(meters.out, fmt(held.out));
-    setText(meters.in, fmt(held.in) + " dB");
-    setText(meters.gr, fmt(-held.gr).replace("\u22120.0", "0.0") + " dB");
+    setText($('[data-meter="out"]'), fmt(held.out));
+    setText($("#levelsTxt"), `Input ${fmt(held.in)} dB, limiter ${fmt(-held.gr).replace("\u22120.0", "0.0")} dB`);
     held = null;
     heldAt = performance.now();
   }

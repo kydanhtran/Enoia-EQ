@@ -294,6 +294,9 @@ pub struct SelectedPresets {
 #[serde(rename_all = "camelCase", default)]
 pub struct AppState {
     pub enabled: bool,
+    /// "Before": the sound without the EQ, to compare. Sent to the page, never read back from the file.
+    #[serde(skip_deserializing)]
+    pub eq_before: bool,
     pub peak_limiter: bool,
     pub auto_gain_compensate: bool,
     pub master_preamp_db: f64,
@@ -363,6 +366,7 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             enabled: true,
+            eq_before: false,
             peak_limiter: true,
             auto_gain_compensate: true,
             master_preamp_db: 0.0,

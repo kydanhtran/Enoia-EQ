@@ -583,6 +583,7 @@ pub fn compile_chain(
     let mut mode_global_db = 0.0;
 
     match state.active_mode {
+        _ if state.eq_before => {} // no band, no mode gain, and so no automatic gain
         EqMode::Basic => {
             if state.working_basic.bass.abs() >= 0.01 {
                 slots[stage_idx] = 0;
@@ -737,6 +738,24 @@ mod tests {
         }
         writer.join().unwrap();
         assert_eq!(unsafe { tb.read_rt() }, 50_000);
+    }
+
+    #[test]
+    fn before_leaves_the_eq_out_in_every_mode() {
+        for mode in [EqMode::Basic, EqMode::Advanced, EqMode::Expert] {
+            let mut st = AppState { active_mode: mode, ..AppState::default() };
+            st.working_basic.bass = 6.0;
+            st.working_advanced.bands[2] = 6.0;
+            st.working_advanced.global = -3.0;
+            st.working_expert_global = -3.0;
+            let after = compile_chain(&st, 48000.0, 1.0, false, 0);
+            assert!(after.pre_gain < 0.99);
+            st.eq_before = true;
+            let before = compile_chain(&st, 48000.0, 1.0, false, 0);
+            assert_eq!((before.num_stages, before.pre_gain), (0, 1.0));
+        }
+        let old: AppState = serde_json::from_str(r#"{"eqBefore": true}"#).unwrap();
+        assert!(!old.eq_before, "the app always starts with the EQ heard");
     }
 
     #[test]
