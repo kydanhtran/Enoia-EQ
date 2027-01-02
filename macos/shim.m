@@ -1635,115 +1635,16 @@ static EnoiaAppDelegate *gAppDelegate = nil;
     [self.webView reloadFromOrigin];
 }
 
-// The Enoia logo (LOGO_LARGE, 512 x 512 grid, y down, one path, nonzero winding): the frame's inner square and the
-// counters of the O and the A run the other way, so they stay open. Coordinates are copied from the brand source.
-static NSBezierPath *enoia_logo_path(void) {
-    NSBezierPath *path = [NSBezierPath bezierPath];
-    path.windingRule = NSWindingRuleNonZero;
-#define M(x, y) [path moveToPoint:NSMakePoint((x), (y))]
-#define L(x, y) [path lineToPoint:NSMakePoint((x), (y))]
-#define C(x1, y1, x2, y2, x, y) [path curveToPoint:NSMakePoint((x), (y)) \
-                                     controlPoint1:NSMakePoint((x1), (y1)) \
-                                     controlPoint2:NSMakePoint((x2), (y2))]
-#define Z() [path closePath]
-    M(0, 0);
-    L(512, 0);
-    L(512, 512);
-    L(0, 512);
-    Z();
-    M(22.8, 489.2);
-    L(489.2, 489.2);
-    L(489.2, 22.8);
-    L(22.8, 22.8);
-    Z();
-    M(50.8, 46.5);
-    L(74.5, 46.5);
-    L(74.5, 299.4);
-    L(50.8, 299.4);
-    Z();
-    M(50.8, 46.5);
-    L(112.6, 46.5);
-    L(112.6, 59.8);
-    L(50.8, 59.8);
-    Z();
-    M(12, 140.9);
-    L(101.8, 140.9);
-    L(101.8, 154.2);
-    L(12, 154.2);
-    Z();
-    M(50.8, 286.1);
-    L(100, 286.1);
-    L(100, 299.4);
-    L(50.8, 299.4);
-    Z();
-    M(91.9, 247.9);
-    L(116.1, 247.9);
-    L(116.1, 500);
-    L(91.9, 500);
-    Z();
-    M(101.1, 247.9);
-    L(121.2, 247.9);
-    L(185.6, 500);
-    L(165.1, 500);
-    Z();
-    M(155.3, 184.7);
-    L(179.1, 184.7);
-    L(179.1, 437.4);
-    L(155.3, 437.4);
-    Z();
-    M(304.6, 256);
-    C(304.6, 341.2, 288.1, 385.1, 256, 385.1);
-    C(223.9, 385.1, 207.4, 341.2, 207.4, 256);
-    C(207.4, 170.8, 223.9, 126.9, 256, 126.9);
-    C(288.1, 126.9, 304.6, 170.8, 304.6, 256);
-    Z();
-    M(278.8, 256);
-    C(278.8, 176.4, 271.7, 140.6, 256, 140.6);
-    C(240.3, 140.6, 233.2, 176.4, 233.2, 256);
-    C(233.2, 335.6, 240.3, 371.4, 256, 371.4);
-    C(271.7, 371.4, 278.8, 335.6, 278.8, 256);
-    Z();
-    M(336.4, 12);
-    L(360.2, 12);
-    L(360.2, 264.1);
-    L(336.4, 264.1);
-    Z();
-    M(412, 247.9);
-    L(431.8, 247.9);
-    L(468.1, 500);
-    L(375.7, 500);
-    Z();
-    M(404.7, 404.9);
-    L(431.4, 404.9);
-    L(417.6, 309);
-    Z();
-    M(392.1, 500);
-    L(444.7, 500);
-    L(433.3, 418.2);
-    L(403, 418.2);
-    Z();
-#undef M
-#undef L
-#undef C
-#undef Z
-    return path;
-}
-
-// Menu bar icon: the logo at 18 x 18 pt as a template image (the menu bar colours it for light and dark). On: full
-// strength. Off: about 40 % alpha. Both images are made once.
+// Menu bar icon: the frame of the app icon, 16 pt with a 1.5 pt line in 18 x 18 pt, as a template image (the menu bar
+// colours it for light and dark). On: full strength. Off: about 40 % alpha. Both images are made once.
 - (NSImage *)createTrayIconImage:(BOOL)active {
     static NSImage *images[2];
     NSImage *cached = images[active ? 1 : 0];
     if (cached) return cached;
-    NSBezierPath *logo = enoia_logo_path();
     CGFloat alpha = active ? 1.0 : 0.4;
-    // flipped:YES gives the same y-down coordinates as the logo source, so no mirroring is needed
-    NSImage *img = [NSImage imageWithSize:NSMakeSize(18, 18) flipped:YES drawingHandler:^BOOL(NSRect dstRect) {
-        NSAffineTransform *t = [NSAffineTransform transform];
-        [t scaleXBy:dstRect.size.width / 512.0 yBy:dstRect.size.height / 512.0];
-        NSBezierPath *scaled = [t transformBezierPath:logo];
+    NSImage *img = [NSImage imageWithSize:NSMakeSize(18, 18) flipped:NO drawingHandler:^BOOL(NSRect dstRect) {
         [[NSColor colorWithWhite:0.0 alpha:alpha] setFill];
-        [scaled fill];
+        NSFrameRectWithWidthUsingOperation(NSInsetRect(dstRect, 1, 1), 1.5, NSCompositingOperationSourceOver);
         return YES;
     }];
     [img setTemplate:YES];
