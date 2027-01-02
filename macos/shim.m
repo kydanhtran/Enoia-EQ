@@ -1635,16 +1635,32 @@ static EnoiaAppDelegate *gAppDelegate = nil;
     [self.webView reloadFromOrigin];
 }
 
-// Menu bar icon: the frame of the app icon, 16 pt with a 1.5 pt line in 18 x 18 pt, as a template image (the menu bar
-// colours it for light and dark). On: full strength. Off: about 40 % alpha. Both images are made once.
+// Menu bar icon: the frame with EQ of the app icon (scripts/generate_icon.py), 16 pt with 1 pt lines in 18 x 18 pt, as
+// a template image (the menu bar colours it for light and dark). On: full strength. Off: about 40 % alpha. Both images
+// are made once.
 - (NSImage *)createTrayIconImage:(BOOL)active {
     static NSImage *images[2];
     NSImage *cached = images[active ? 1 : 0];
     if (cached) return cached;
     CGFloat alpha = active ? 1.0 : 0.4;
-    NSImage *img = [NSImage imageWithSize:NSMakeSize(18, 18) flipped:NO drawingHandler:^BOOL(NSRect dstRect) {
-        [[NSColor colorWithWhite:0.0 alpha:alpha] setFill];
-        NSFrameRectWithWidthUsingOperation(NSInsetRect(dstRect, 1, 1), 1.5, NSCompositingOperationSourceOver);
+    // flipped:YES: y runs down, as in the script. One unit there is half a point here.
+    NSImage *img = [NSImage imageWithSize:NSMakeSize(18, 18) flipped:YES drawingHandler:^BOOL(NSRect dstRect) {
+        (void)dstRect;
+        NSBezierPath *p = [NSBezierPath bezierPathWithRect:NSMakeRect(1.5, 1.5, 15, 15)];
+        // E
+        [p moveToPoint:NSMakePoint(7.5, 5.5)];
+        [p lineToPoint:NSMakePoint(4.5, 5.5)];
+        [p lineToPoint:NSMakePoint(4.5, 12.5)];
+        [p lineToPoint:NSMakePoint(7.5, 12.5)];
+        [p moveToPoint:NSMakePoint(4.5, 9)];
+        [p lineToPoint:NSMakePoint(7.5, 9)];
+        // Q
+        [p appendBezierPathWithRoundedRect:NSMakeRect(9.5, 5.5, 4, 7) xRadius:2 yRadius:2];
+        [p moveToPoint:NSMakePoint(11.6, 10.25)];
+        [p lineToPoint:NSMakePoint(14.15, 13.75)];
+        p.lineWidth = 1;
+        [[NSColor colorWithWhite:0.0 alpha:alpha] setStroke];
+        [p stroke];
         return YES;
     }];
     [img setTemplate:YES];
