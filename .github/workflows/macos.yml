@@ -23,6 +23,25 @@ jobs:
           persist-credentials: false
       - run: cargo test --locked
 
+  # Installs the latest release as a user would, opens it, and installs again over the running app
+  install:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          app="/Applications/Enoia EQ.app"
+          for round in first update; do
+            /bin/bash < scripts/install.sh
+            sleep 5
+            pgrep -x enoia-eq
+            if xattr -r "$app" | grep -i quarantine; then exit 1; fi
+          done
+          ls -A /Applications | grep -i enoia
+          test "$(ls -A /Applications | grep -ic enoia)" = 1
+
   app:
     runs-on: macos-15
     timeout-minutes: 20

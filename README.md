@@ -5,6 +5,15 @@ A system-wide equalizer for macOS 14.2 or later, written in Rust. It has three m
 ![Enoia EQ in Expert mode](docs/screenshots/expert-light.png)
 
 ## Install
+Open Terminal, paste this line and press Return. It needs a Mac with Apple silicon.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kydanhtran/Enoia-EQ/main/scripts/install.sh | bash
+```
+
+[The script](scripts/install.sh) downloads the latest release, checks it against the SHA-256 that GitHub shows for it, puts it in Applications and opens it. Run the same line to update; presets and settings are kept. macOS shows no warning this way, because only files from a browser are marked as downloaded from the internet.
+
+Or by hand:
 1. Download `Enoia-EQ-<version>.dmg` from [Releases](https://github.com/kydanhtran/Enoia-EQ/releases). It needs a Mac with Apple silicon.
 2. Open it and drag Enoia EQ into Applications.
 3. The app is not notarized by Apple, so macOS may block it the first time. If you trust this source, open System Settings > Privacy & Security, scroll down to Security and click "Open Anyway".
