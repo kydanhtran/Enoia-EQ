@@ -1744,7 +1744,11 @@ mod tests {
         assert_eq!(gain(&r), 1.5, "at full volume the boost stays");
         r.backend.devices.lock()[0].hardware_volume = Some(0.5);
         r.hal(HAL_VOLUME_CHANGED, 100);
-        sleep_ms(300);
+        // a busy machine can be late: wait for the result, not for a fixed time
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while gain(&r) != 1.0 && Instant::now() < deadline {
+            sleep_ms(20);
+        }
         let (g, started) = (gain(&r), r.started());
         r.finish();
         assert_eq!(g, 1.0);
