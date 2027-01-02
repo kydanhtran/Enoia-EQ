@@ -66,3 +66,5 @@ jobs:
         with:
           persist-credentials: false
       - run: bash scripts/ci_dock.sh
+      - uses: actions/upload-artifact@v4
+        with: { name: shots, path: shots, retention-days: 1 }
