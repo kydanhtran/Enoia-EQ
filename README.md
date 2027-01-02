@@ -11,7 +11,7 @@ Open Terminal, paste this line and press Return. It needs a Mac with Apple silic
 curl -fsSL https://raw.githubusercontent.com/kydanhtran/Enoia-EQ/main/scripts/install.sh | bash
 ```
 
-[The script](scripts/install.sh) downloads the latest release, checks it against the SHA-256 that GitHub shows for it, puts it in Applications and opens it. Run the same line to update; presets and settings are kept. macOS shows no warning this way, because only files from a browser are marked as downloaded from the internet.
+[The script](scripts/install.sh) downloads the latest release, checks that it is undamaged, puts it in Applications and opens it. Run the same line to update; presets and settings are kept. macOS shows no warning this way, because only files from a browser are marked as downloaded from the internet.
 
 Or by hand:
 1. Download `Enoia-EQ-<version>.dmg` from [Releases](https://github.com/kydanhtran/Enoia-EQ/releases). It needs a Mac with Apple silicon.

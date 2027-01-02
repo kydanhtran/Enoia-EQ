@@ -19,12 +19,13 @@ main() {
   trap 'hdiutil detach "$WORK/mnt" -force -quiet 2>/dev/null || true; rm -rf "$WORK" "$NEW"' EXIT
 
   echo "Downloading the latest Enoia EQ..."
-  curl -fsSL -o "$WORK/release.json" https://api.github.com/repos/kydanhtran/Enoia-EQ/releases/latest || fail "GitHub did not answer. Try again later."
-  get() { plutil -extract "$1" raw -o - "$WORK/release.json"; }
-  local url digest; url="$(get assets.0.browser_download_url)"; digest="$(get assets.0.digest)"
-  case "$url" in https://github.com/*.dmg) ;; *) fail "the release has no disk image." ;; esac
-  curl -fL --progress-bar -o "$WORK/app.dmg" "$url" || fail "the download stopped. Try again."
-  [ "sha256:$(shasum -a 256 "$WORK/app.dmg" | cut -d' ' -f1)" = "$digest" ] || fail "the file is not the one that was released."
+  # the page of the latest release ends in its version; GitHub's API would refuse busy networks
+  local repo=https://github.com/kydanhtran/Enoia-EQ page version
+  page="$(curl -fsSL -o /dev/null -w '%{url_effective}' "$repo/releases/latest")" || fail "GitHub did not answer. Try again later."
+  version="${page##*/v}"
+  [[ "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]] || fail "no release was found."
+  curl -fL --progress-bar -o "$WORK/app.dmg" "$repo/releases/download/v$version/Enoia-EQ-$version.dmg" || fail "the download stopped. Try again."
+  hdiutil verify -quiet "$WORK/app.dmg" || fail "the download is damaged. Try again."
 
   mkdir "$WORK/mnt"
   hdiutil attach -nobrowse -noautoopen -readonly -quiet -mountpoint "$WORK/mnt" "$WORK/app.dmg"
