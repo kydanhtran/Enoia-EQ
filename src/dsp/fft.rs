@@ -101,7 +101,7 @@ impl ParkingAnalyzer {
         self.parked
     }
 
-    /// Call on every tick that sends nothing for another reason (hidden window, not Expert).
+    /// Call on every tick that sends nothing for another reason (hidden window, EQ or spectrum off).
     pub fn wake(&mut self) {
         self.parked = false;
     }

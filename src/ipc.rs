@@ -5,7 +5,7 @@ use crate::audio::{
     list_output_devices, open_audio_capture_settings, register_global_listeners, set_device_mute,
     set_device_volume,
 };
-use crate::dsp::fft::ParkingAnalyzer;
+use crate::dsp::fft::{ParkingAnalyzer, QUIET_PEAK_DB};
 use crate::dsp::{spatial, spectrum_bin_frequencies, voice, DspEngine};
 use crate::models::{
     default_expert_bands, limited_bands, AdvancedGains, AppState, BandwidthUnit, BasicGains, ConnectionStatus,
@@ -22,6 +22,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 static INDEX_HTML: &[u8] = include_bytes!("../assets/index.html");
+static TOKENS_CSS: &[u8] = include_bytes!("../assets/tokens.css");
+static PARTS_CSS: &[u8] = include_bytes!("../assets/parts.css");
 static STYLES_CSS: &[u8] = include_bytes!("../assets/styles.css");
 static APP_JS: &[u8] = include_bytes!("../assets/app.js");
 static GEIST_WOFF2: &[u8] = include_bytes!("../assets/fonts/Geist.woff2");
@@ -208,7 +210,7 @@ impl AppRuntime {
     fn sync_spectrum_flag(&self) {
         let visible = self.window_visible.load(Ordering::Relaxed);
         let st = self.state.read();
-        let active = visible && st.enabled && st.spectrum_enabled && st.active_mode == EqMode::Expert;
+        let active = visible && st.enabled && st.spectrum_enabled;
         self.dsp.set_spectrum_active(active);
     }
 
@@ -258,31 +260,39 @@ impl AppRuntime {
                 let mut analyzer = ParkingAnalyzer::new();
                 let mut last_tick = Instant::now();
                 let mut last_cb = 0u64;
-                let mut idle = true;
+                let mut wait = 500;
+                let mut quiet_sent = false;
                 loop {
-                    // 25 fps while the spectrum is being sent, slow polling otherwise
-                    std::thread::sleep(Duration::from_millis(if idle { 500 } else { 40 }));
-                    idle = true;
+                    // 25 fps while the spectrum is being sent, 10 for the peaks alone, slow polling otherwise
+                    std::thread::sleep(Duration::from_millis(wait));
+                    wait = 500;
                     if !*rt.ui_ready.read() || !rt.window_visible.load(Ordering::Relaxed) {
                         analyzer.wake();
                         continue;
                     }
-                    let should_run = {
+                    let (enabled, spectrum) = {
                         let st = rt.state.read();
-                        st.enabled && st.spectrum_enabled && st.active_mode == EqMode::Expert
+                        (st.enabled, st.spectrum_enabled)
                     };
-                    if !should_run {
+                    if !enabled {
                         analyzer.wake();
                         continue;
                     }
-                    // The 40 ms tick stays: it is what notices the sound coming back.
-                    idle = false;
+                    // The short tick stays in silence: it is what notices the sound coming back.
+                    wait = if spectrum { 40 } else { 100 };
                     let sr = rt.current_sample_rate();
                     let (mut in_db, mut out_db, mut gr_db) = rt.dsp.peak_telemetry();
                     // Nothing visible (silence, curves on the floor): one last frame, then no FFT, no JSON, no message.
-                    let Some((pre_bins, post_bins)) =
+                    let bins = if spectrum {
                         analyzer.tick(&rt.dsp.pre_ring, &rt.dsp.post_ring, sr, in_db, out_db)
-                    else {
+                    } else {
+                        analyzer.wake();
+                        let quiet = in_db <= QUIET_PEAK_DB && out_db <= QUIET_PEAK_DB;
+                        let send = !(quiet && quiet_sent);
+                        quiet_sent = quiet;
+                        send.then(Default::default)
+                    };
+                    let Some((pre_bins, post_bins)) = bins else {
                         continue;
                     };
                     if analyzer.is_parked() {
@@ -902,10 +912,12 @@ fn forget_missing_presets(st: &mut AppState) {
 /// Window content size and minimum content size, in points.
 fn window_spec(mode: EqMode, wide: bool) -> (f64, f64, f64, f64) {
     let (h, min_h) = match (mode, wide) {
-        (EqMode::Basic, _) => (280.0, 280.0),
-        (EqMode::Advanced, _) => (404.0, 368.0),
-        (EqMode::Expert, true) => (560.0, 500.0),
-        (EqMode::Expert, false) => (540.0, 500.0),
+        (EqMode::Basic, false) => (360.0, 360.0),
+        (EqMode::Basic, true) => (500.0, 480.0),
+        (EqMode::Advanced, false) => (480.0, 440.0),
+        (EqMode::Advanced, true) => (560.0, 480.0),
+        (EqMode::Expert, false) => (620.0, 560.0),
+        (EqMode::Expert, true) => (640.0, 560.0),
     };
     (if wide { 800.0 } else { 416.0 }, h, 416.0, min_h)
 }
@@ -1057,6 +1069,8 @@ pub extern "C" fn enoia_rust_get_asset(
                 .unwrap_or_else(|| "light".to_string());
             (index_page(&theme), b"text/html; charset=utf-8\0")
         }
+        "tokens.css" => (TOKENS_CSS, b"text/css; charset=utf-8\0"),
+        "parts.css" => (PARTS_CSS, b"text/css; charset=utf-8\0"),
         "styles.css" => (STYLES_CSS, b"text/css; charset=utf-8\0"),
         "app.js" => (APP_JS, b"application/javascript; charset=utf-8\0"),
         "fonts/Geist.woff2" => (GEIST_WOFF2, b"font/woff2\0"),

@@ -131,7 +131,7 @@
 
   function fmtDbShort(v) {
     const r = Math.abs(v) < 0.05 ? 0 : v;
-    return `${r > 0 ? "+" : ""}${r.toFixed(1)}`;
+    return `${r > 0 ? "+" : ""}${r.toFixed(1)}`.replace("-", "\u2212");
   }
   const fmtDbUnit = (v) => `${fmtDbShort(v)} dB`;
   function fmtHz(f) {
@@ -161,7 +161,7 @@
     if (html != null) n.innerHTML = html;
     return n;
   }
-  const icon = (id, cls = "") => `<svg class="i ${cls}" aria-hidden="true"><use href="#${String(id).replace(/[^\w-]/g, "")}"/></svg>`;
+  const icon = (id, cls = "") => `<svg class="icon ${cls}" aria-hidden="true"><use href="#${String(id).replace(/[^\w-]/g, "")}"/></svg>`;
   function setText(node, text) {
     if (node.textContent !== text) node.textContent = text;
   }
@@ -172,30 +172,26 @@
   function initSlider(node, o) {
     const min = o.min, max = o.max, rng = max - min;
     const origin = o.origin ?? min;
-    const notch = o.notch ?? origin;
     const kstep = o.kstep || rng / 100;
     const quant = o.quantize || ((v) => v);
     const text = o.text || String;
     let value = clamp(o.value ?? origin, min, max);
     let drag = null;
 
-    node.classList.add("slider");
-    if (o.vertical) node.classList.add("v");
-    if (o.fromStart) node.classList.add("from-start");
+    node.classList.add("e-range");
+    if (o.vertical) node.classList.add("tall");
     node.setAttribute("role", "slider");
     node.tabIndex = 0;
     if (o.label) node.setAttribute("aria-label", o.label);
     node.setAttribute("aria-valuemin", min);
     node.setAttribute("aria-valuemax", max);
     if (o.vertical) node.setAttribute("aria-orientation", "vertical");
-    node.innerHTML = '<span class="rail"></span><span class="fill"></span><span class="notch"></span><span class="thumb"></span>';
+    node.innerHTML = "<i></i>";
     const pos = (v) => (v - min) / rng;
-    node.style.setProperty("--n", pos(notch));
 
     function paint() {
       node.style.setProperty("--p", pos(value));
-      node.style.setProperty("--a", pos(Math.min(value, origin)));
-      node.style.setProperty("--b", pos(Math.max(value, origin)));
+      node.style.setProperty("--v", pos(value) * 100 + "%");
       node.setAttribute("aria-valuenow", String(+value.toFixed(4)));
       node.setAttribute("aria-valuetext", text(value));
     }
@@ -210,7 +206,7 @@
     }
     function fromPointer(e) {
       const r = node.getBoundingClientRect();
-      const t = o.vertical ? 1 - (e.clientY - r.top - 6) / (r.height - 12) : (e.clientX - r.left - 6) / (r.width - 12);
+      const t = o.vertical ? 1 - (e.clientY - r.top - 2) / (r.height - 4) : (e.clientX - r.left - 2) / (r.width - 4);
       user(min + clamp(t, 0, 1) * rng, false, true);
     }
     const disabled = () => node.getAttribute("aria-disabled") === "true";
@@ -380,35 +376,38 @@
   addEventListener("blur", () => closeMenus(false));
   addEventListener("resize", () => closeMenus(false));
 
-  // groups: [{label?, items:[{id,t,icon?,checked?,cmd?,danger?,meta?,disabled?}]}]. All text goes in with textContent.
+  // groups: [{label?, items:[{id,t,icon?,checked?,danger?,meta?,key?,disabled?}]}]. All text goes in with textContent.
   function menuList(trigger, groups, pick, o = {}) {
     if (trigger.getAttribute("aria-expanded") === "true") { closeMenus(true); return; }
-    const m = el("div", "menu");
+    const m = el("div", "e-menu grow");
     m.setAttribute("role", "menu");
     m.setAttribute("aria-label", o.label || trigger.getAttribute("aria-label") || "");
     const radio = groups.some((g) => g.items.some((i) => "checked" in i));
     for (const g of groups) {
       if (!g.items.length) continue;
-      const gd = el("div", "g");
+      if (m.childElementCount) m.appendChild(el("hr"));
+      const gd = el("div");
       gd.setAttribute("role", "group");
       if (g.label) {
-        const gl = el("div", "gl");
+        const gl = el("p", "small soft");
         gl.textContent = g.label;
         gl.setAttribute("aria-hidden", "true");
         gd.appendChild(gl);
         gd.setAttribute("aria-label", g.label);
       }
       for (const it of g.items) {
-        const b = el("button", "mi" + (it.cmd ? " cmd" : "") + (it.danger ? " danger" : ""));
+        const b = el("button", "mi");
+        if (it.danger) b.style.color = "var(--danger)";
         b.type = "button";
         b.tabIndex = -1;
         b.setAttribute("role", radio ? "menuitemradio" : "menuitem");
         if (radio) b.setAttribute("aria-checked", it.checked ? "true" : "false");
         if (it.disabled) b.setAttribute("aria-disabled", "true");
-        if (radio) { const ck = el("span", "ck", it.checked ? icon("i-check", "s") : ""); b.appendChild(ck); }
-        if (it.icon) b.insertAdjacentHTML("beforeend", icon(it.icon, "s"));
-        const t = el("span", "t"); t.textContent = it.t; b.appendChild(t);
-        if (it.meta) { const mt = el("span", "meta"); mt.textContent = it.meta; b.appendChild(mt); }
+        if (it.icon) b.insertAdjacentHTML("beforeend", icon(it.icon));
+        const t = el("span", "txt"); t.textContent = it.t; b.appendChild(t);
+        if (it.key) { const k = el("kbd", "e-key e-push"); k.style.padding = "0 4px"; k.textContent = it.key; b.appendChild(k); }
+        if (it.meta) { const mt = el("span", "meta soft e-push"); mt.textContent = it.meta; b.appendChild(mt); }
+        if (it.checked) b.insertAdjacentHTML("beforeend", icon("i-check", "e-push"));
         b.addEventListener("click", () => {
           if (it.disabled) return;
           if (o.stay) closeTop(true); else closeMenus(true); // stay: only this list closes, its panel stays open
@@ -441,33 +440,13 @@
   }
 
   const dialogOpen = () => $$(".scrim").some((s) => !s.hidden);
-  const tip = $("#tip");
-  let tipTimer = 0;
-  document.addEventListener("pointerover", (e) => {
-    const t = e.target.closest && e.target.closest("[data-tip]");
-    clearTimeout(tipTimer);
-    if (!t) { tip.classList.remove("on"); return; }
-    tipTimer = setTimeout(() => {
-      if (t.getAttribute("aria-expanded") === "true") return;
-      tip.textContent = t.dataset.tip;
-      const r = t.getBoundingClientRect();
-      tip.classList.add("on");
-      const w = tip.offsetWidth, h = tip.offsetHeight;
-      tip.style.left = clamp(r.left + r.width / 2 - w / 2, 8, innerWidth - w - 8) + "px";
-      const below = r.bottom + 6;
-      tip.style.top = (below + h > innerHeight - 4 ? Math.max(4, r.top - h - 6) : below) + "px";
-    }, 400);
-  });
-  document.addEventListener("pointerdown", () => { clearTimeout(tipTimer); tip.classList.remove("on"); }, true);
-
   // =========================================================================
   // TOAST
   // =========================================================================
   let toastTimer = 0;
-  function showToast(message, kind = "info") {
+  function showToast(message) {
     const t = $("#toast");
     setText($("#toastText"), message);
-    t.className = `toast ${kind}`;
     t.hidden = false;
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => { t.hidden = true; }, 2400);
@@ -527,6 +506,7 @@
     if (!store.state) return;
     store.edited = true;
     renderPresetRow();
+    graph.requestStatic();
     history.note();
   }
 
@@ -609,18 +589,11 @@
   });
   $("#status").addEventListener("click", () => postIpc("reconnect"));
   $("#openSettings").addEventListener("click", () => postIpc("openAudioCaptureSettings"));
-  // "auto" follows macOS through the media query; the button always shows the result and leaves auto when pressed.
+  // "auto" follows macOS through the media query.
   const darkMq = matchMedia("(prefers-color-scheme: dark)");
   const themePref = () => (["dark", "auto"].includes(store.state?.theme) ? store.state.theme : "light");
   const themeNow = () => (themePref() === "auto" ? (darkMq.matches ? "dark" : "light") : themePref());
   darkMq.addEventListener("change", () => { if (themePref() === "auto") renderTheme(); });
-  $("#theme").addEventListener("click", () => {
-    if (!store.state) return;
-    const next = themeNow() === "dark" ? "light" : "dark";
-    store.state.theme = next;
-    postIpc("setTheme", { theme: next });
-    renderTheme();
-  });
   $("#modes").addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-mode]");
     if (btn) switchMode(btn.dataset.mode);
@@ -646,15 +619,9 @@
   }
 
   function renderTheme() {
-    const theme = themeNow(), pref = themePref();
-    if (document.documentElement.dataset.theme === theme && $("#theme").dataset.theme === theme && $("#theme").dataset.pref === pref) return;
+    const theme = themeNow();
+    if (document.documentElement.dataset.theme === theme) return;
     document.documentElement.dataset.theme = theme;
-    $("#theme").dataset.theme = theme;
-    $("#theme").dataset.pref = pref;
-    $("#theme").innerHTML = icon(theme === "dark" ? "i-sun" : "i-moon");
-    const lab = (theme === "dark" ? "Light appearance" : "Dark appearance") + (pref === "auto" ? " (Auto is on)" : "");
-    $("#theme").setAttribute("aria-label", lab);
-    $("#theme").dataset.tip = lab;
     graph.themeChanged();
   }
   function renderPower() {
@@ -667,8 +634,7 @@
     document.body.dataset.mode = mode;
     $$("#modes button").forEach((b) => {
       const on = b.dataset.mode === mode;
-      b.setAttribute("aria-checked", String(on));
-      b.tabIndex = on ? 0 : -1;
+      b.setAttribute("aria-pressed", String(on));
     });
     $("#v-basic").hidden = mode !== "basic";
     $("#v-adv").hidden = mode !== "advanced";
@@ -692,7 +658,7 @@
     b.setAttribute("aria-label", `Status: ${text}. Click to reconnect`);
     $("#banner").hidden = !perm;
     $("#shell").classList.toggle("has-banner", perm);
-    if (perm) $("#bannerText").dataset.tip = conn.detail || "Enoia EQ needs System Audio Recording access.";
+    if (perm) $("#bannerText").title = conn.detail || "Enoia EQ needs System Audio Recording access.";
   }
 
   // =========================================================================
@@ -723,7 +689,7 @@
   });
   const volText = (total) => `${Math.round(total * 100)}%`;
   const volApi = initSlider($("#vol"), {
-    min: 0, max: 1.5, origin: 0, notch: 1.0, def: 1.0, kstep: 0.01, wheel: 1.5 / 80, fromStart: true, value: 1.0,
+    min: 0, max: 1.5, origin: 0, def: 1.0, kstep: 0.01, wheel: 1.5 / 80, value: 1.0,
     label: "Volume", text: volText, out: true, onUser: holdVol,
     // a push during the drag only restores the local gain; sending again would start a push/send loop
     reapply(total) {
@@ -766,7 +732,7 @@
   const balText = (b) => (b === 0 ? "C" : b < 0 ? `L ${Math.round(-b * 100)}` : `R ${Math.round(b * 100)}`);
   const balSender = frameSender(() => store.state && postIpc("setBalance", { balance: store.state.balance ?? 0 }));
   const balApi = initSlider($("#bal"), {
-    out: true, min: -1, max: 1, origin: 0, notch: 0, def: 0, kstep: 0.05, wheel: 2 / 80, value: 0, label: "Balance",
+    out: true, min: -1, max: 1, origin: 0, def: 0, kstep: 0.05, wheel: 2 / 80, value: 0, label: "Balance",
     text: (v) => (Math.abs(v) < 0.03 ? "center" : v < 0 ? `left ${Math.round(-v * 100)}` : `right ${Math.round(v * 100)}`),
     onInput(bal, commit) {
       if (Math.abs(bal) < 0.03) bal = 0; // dead zone around the centre, as before
@@ -780,7 +746,7 @@
   $("#mute").addEventListener("click", () => {
     const dev = getActiveDevice();
     if (!dev) return;
-    if (dev.canMute === false) { showToast(NO_MUTE, "warn"); return; }
+    if (dev.canMute === false) { showToast(NO_MUTE); return; }
     postIpc("setDeviceMute", { uid: dev.uid, muted: !dev.isMuted });
   });
 
@@ -788,7 +754,6 @@
     const dev = getActiveDevice();
     const name = dev ? dev.name : store.state || store.connection ? "No output device" : "Looking for devices…";
     setText($("#deviceName"), name);
-    $("#deviceIcon").innerHTML = `<use href="#${transportIcon(dev?.transport)}"/>`;
     if (dev) {
       const policy = getDevicePolicy(dev);
       const hasHw = dev.hardwareVolume !== null && dev.hardwareVolume !== undefined;
@@ -805,9 +770,9 @@
       b.innerHTML = icon(muted ? "i-volume-off" : "i-volume");
       const lab = muted ? "Unmute" : "Mute";
       b.setAttribute("aria-label", lab);
-      b.dataset.tip = dev.canMute === false ? NO_MUTE : lab;
+      b.title = dev.canMute === false ? NO_MUTE : lab;
       b.setAttribute("aria-disabled", String(dev.canMute === false));
-      $(".out-vol").classList.toggle("is-muted", muted);
+      $(".vol").classList.toggle("is-muted", muted);
     }
     $("#mute").disabled = !dev;
   }
@@ -852,24 +817,26 @@
     const can = history.can();
     const canEdit = Boolean(sel && !sel.isFactory);
     const items = [
-      { id: "update", t: "Update preset", icon: "i-refresh", cmd: true, disabled: !(canEdit && store.edited), meta: sel && sel.isFactory ? "Factory preset" : "" },
-      { id: "rename", t: "Rename", icon: "i-edit", cmd: true, disabled: !canEdit, meta: sel && sel.isFactory ? "Factory preset" : "" },
-      { id: "zero", t: "Reset to 0 dB", icon: "i-reset", cmd: true },
+      ...(store.twoCols ? [] : [{ id: "save", t: "Save as new", icon: "i-plus" }]), // a button of its own in the wide window
+      { id: "update", t: "Update preset", icon: "i-refresh", disabled: !(canEdit && store.edited), meta: sel && sel.isFactory ? "Factory preset" : "" },
+      { id: "rename", t: "Rename", icon: "i-edit", disabled: !canEdit, meta: sel && sel.isFactory ? "Factory preset" : "" },
+      { id: "zero", t: "Reset to 0 dB", icon: "i-reset" },
     ];
     const del = [
-      { id: "delete", t: "Delete", icon: "i-trash", cmd: true, danger: true, disabled: !canEdit, meta: sel && sel.isFactory ? "Factory preset" : "" },
+      { id: "delete", t: "Delete", icon: "i-trash", danger: true, disabled: !canEdit, meta: sel && sel.isFactory ? "Factory preset" : "" },
     ];
     const steps = [
-      { id: "undo", t: "Undo", cmd: true, disabled: !can.undo, meta: "⌘Z" },
-      { id: "redo", t: "Redo", cmd: true, disabled: !can.redo, meta: "⇧⌘Z" },
+      { id: "undo", t: "Undo", disabled: !can.undo, key: "⌘Z" },
+      { id: "redo", t: "Redo", disabled: !can.redo, key: "⇧⌘Z" },
     ];
     const io = [
-      { id: "import", t: "Import…", cmd: true },
-      { id: "export", t: "Export this preset…", cmd: true, disabled: !sel },
-      { id: "exportAll", t: "Export all of yours…", cmd: true, disabled: !store.state.presets.some((p) => !p.isFactory) },
+      { id: "import", t: "Import…" },
+      { id: "export", t: "Export this preset…", disabled: !sel },
+      { id: "exportAll", t: "Export all of yours…", disabled: !store.state.presets.some((p) => !p.isFactory) },
     ];
     menuList($("#presetMore"), [{ items: steps }, { items }, { items: io }, { items: del }], (it) => {
       if (it.id === "update") { store.edited = false; postIpc("updateSelectedPreset"); renderPresetRow(); }
+      else if (it.id === "save") openNameDialog("save", "", $("#presetMore"));
       else if (it.id === "rename") { if (sel) openNameDialog("rename", sel.name, $("#presetMore")); }
       else if (it.id === "delete") { if (sel) postIpc("deletePreset", { id: sel.id }); }
       else if (it.id === "zero") resetFlat();
@@ -982,7 +949,7 @@
       t.select();
       if (!document.execCommand("copy")) { setText($("#ioErr"), "Couldn't copy. Press ⌘C instead."); return; }
       closeIo();
-      showToast("Copied", "ok");
+      showToast("Copied");
       return;
     }
     const r = parseImport(t.value);
@@ -1016,7 +983,7 @@
       cancelEqDrags();
       postIpc("importPresetsJson", { json: JSON.stringify(presets.map((p, i) => ({ ...p, id: `user-${Date.now()}-${i}` }))) });
     }
-    if (problem) showToast(problem, "warn");
+    if (problem) showToast(problem);
   });
   $("#ioCancel").addEventListener("click", closeIo);
   $("#ioOk").addEventListener("click", submitIo);
@@ -1086,7 +1053,7 @@
     else postIpc("setAdvancedGains", { advanced: s.workingAdvanced });
   }
   const globalApi = initSlider($("#gain"), {
-    min: -24, max: 24, origin: 0, notch: 0, def: 0, kstep: 0.5, value: 0, label: "Gain",
+    min: -24, max: 24, origin: 0, def: 0, kstep: 0.5, value: 0, label: "Gain",
     quantize: (v) => snapDb(v, 0.15), text: fmtDbUnit,
     onInput(v, commit) {
       setText($("#gainVal"), fmtDbUnit(v));
@@ -1098,14 +1065,6 @@
       if (commit) globalSender.now(); else globalSender.schedule();
     },
   });
-  $("#auto").addEventListener("click", () => {
-    if (!store.state) return;
-    const next = !store.state.autoGainCompensate;
-    store.state.autoGainCompensate = next;
-    $("#auto").setAttribute("aria-checked", String(next));
-    postIpc("setAutoGain", { enabled: next });
-  });
-
   // =========================================================================
   // BASIC
   // =========================================================================
@@ -1114,10 +1073,10 @@
   $$(".bblock").forEach((blk) => {
     const key = blk.dataset.b;
     const input = $(".bval", blk);
-    const showVal = () => fmtDbShort(store.state?.workingBasic?.[key] ?? 0).replace("-", "\u2212");
+    const showVal = () => fmtDbUnit(store.state?.workingBasic?.[key] ?? 0);
     input.setAttribute("aria-label", `${BASIC_NAMES[key]}, gain in dB`);
     const api = initSlider($(".bsl", blk), {
-      min: -12, max: 12, origin: 0, notch: 0, def: 0, kstep: 0.5, wheel: 24 / 80, value: 0, label: BASIC_NAMES[key],
+      min: -12, max: 12, origin: 0, def: 0, kstep: 0.5, wheel: 24 / 80, value: 0, label: BASIC_NAMES[key],
       quantize: (v) => snapDb(v, 0.15), text: fmtDbUnit,
       onInput(v, commit) {
         if (!store.state) return;
@@ -1144,7 +1103,6 @@
     });
     basicRefs[key] = { api, field };
     const help = $(".vh", blk);
-    $(".bid", blk).dataset.tip = help.textContent; // on the label only: a tip over the slider would cover the next row
     api.el.setAttribute("aria-describedby", help.id);
   });
 
@@ -1157,20 +1115,20 @@
     const host = $("#v-adv");
     ADV_FREQS.forEach((hz, i) => {
       const col = el("div", "col");
-      const input = el("input", "val");
+      const input = el("input", "val n");
       input.type = "text";
       input.inputMode = "decimal";
       input.autocomplete = "off";
       input.spellcheck = false;
       input.setAttribute("aria-label", `${ADV_LABELS[i]} Hz, gain in dB`);
       const f = el("div");
-      const hzl = el("span", "hz");
+      const hzl = el("span", "soft n");
       hzl.textContent = ADV_LABELS[i];
       hzl.setAttribute("aria-hidden", "true");
       col.append(input, f, hzl);
       host.appendChild(col);
       const api = initSlider(f, {
-        vertical: true, min: -12, max: 12, origin: 0, notch: 0, def: 0, kstep: 0.5, wheel: 0.4, wheelShift: 0.1, value: 0,
+        vertical: true, min: -12, max: 12, origin: 0, def: 0, kstep: 0.5, wheel: 0.4, wheelShift: 0.1, value: 0,
         label: `${ADV_LABELS[i]} Hz`, quantize: (v) => snapDb(v, 0.1), text: fmtDbUnit,
         onInput(v, commit) {
           if (!store.state) return;
@@ -1190,7 +1148,7 @@
         postIpc("setAdvancedGains", { advanced: store.state.workingAdvanced });
       };
       const field = bindField(input, {
-        show: () => fmtDbShort(store.state?.workingAdvanced?.bands?.[i] ?? 0),
+        show: () => (store.twoCols ? fmtDbUnit : fmtDbShort)(store.state?.workingAdvanced?.bands?.[i] ?? 0),
         edit: () => (store.state?.workingAdvanced?.bands?.[i] ?? 0).toFixed(1),
         commit: (raw) => commitNum(parseNum(raw)),
         step: (d) => commitNum((store.state?.workingAdvanced?.bands?.[i] ?? 0) + d * 0.5),
@@ -1225,24 +1183,15 @@
     }
     if (reveal) revealStrip(i);
   }
-  // Scroll the strip row (narrow layout) so band i is fully visible, clear of the fades at both ends.
+  // Scroll the strip row (narrow layout) so band i is fully visible.
   function revealStrip(i) {
     const box = $("#strips"), r = strips[i];
     if (!r || box.scrollWidth <= box.clientWidth) return;
     const b = box.getBoundingClientRect(), s = r.sb.getBoundingClientRect();
     if (s.left < b.left) box.scrollLeft += s.left - b.left - 2;
     else if (s.right > b.right) box.scrollLeft += s.right - b.right + 2;
-    updateFades();
-  }
-  function updateFades() {
-    const box = $("#strips");
-    const max = box.scrollWidth - box.clientWidth;
-    $("#fadeL").classList.toggle("on", box.scrollLeft > 1);
-    $("#fadeR").classList.toggle("on", max > 1 && box.scrollLeft < max - 1);
   }
   $("#addBand").addEventListener("click", addBand);
-  $("#strips").addEventListener("scroll", updateFades, { passive: true });
-  new ResizeObserver(updateFades).observe($("#strips"));
 
   function buildStrips() {
     const host = $("#strips");
@@ -1257,18 +1206,18 @@
       const sb = el("div", "sb");
       sb.setAttribute("role", "group");
       sb.innerHTML =
-        `<div class="sb-top"><button type="button" class="num-btn" aria-pressed="true"><span></span></button>` +
-        `<button type="button" class="type" aria-haspopup="menu" aria-expanded="false"></button></div>` +
-        `<input class="val g" type="text" inputmode="decimal" autocomplete="off" spellcheck="false">` +
+        `<div class="sb-top"><button type="button" class="num-btn" aria-pressed="true"><span class="e-key"></span></button>` +
+        `<button type="button" class="e-icon type" aria-haspopup="menu" aria-expanded="false"></button></div>` +
+        `<input class="val n g" type="text" inputmode="decimal" autocomplete="off" spellcheck="false">` +
         `<div class="gs"></div>` +
-        `<input class="val f" type="text" inputmode="decimal" autocomplete="off" spellcheck="false">` +
-        `<label class="qf"><input class="qi" type="text" inputmode="decimal" autocomplete="off" spellcheck="false"></label>` +
-        `<button type="button" class="del" data-tip="Delete band" aria-label="Delete band ${i + 1}">${icon("i-trash")}</button>`;
+        `<input class="val n f" type="text" inputmode="decimal" autocomplete="off" spellcheck="false">` +
+        `<input class="val n soft qi" type="text" inputmode="decimal" autocomplete="off" spellcheck="false">` +
+        `<button type="button" class="e-icon del" title="Delete band" aria-label="Delete band ${i + 1}">${icon("i-trash")}</button>`;
       host.appendChild(sb);
       $(".num-btn span", sb).textContent = String(i + 1);
-      const r = { sb, numBtn: $(".num-btn", sb), type: $(".type", sb), g: $(".g", sb), f: $(".f", sb), q: $(".qi", sb), qf: $(".qf", sb) };
+      const r = { sb, numBtn: $(".num-btn", sb), type: $(".type", sb), g: $(".g", sb), f: $(".f", sb), q: $(".qi", sb) };
       r.slider = initSlider($(".gs", sb), {
-        vertical: true, min: -24, max: 24, origin: 0, notch: 0, def: 0, kstep: 0.5, wheel: 0.4, wheelShift: 0.1, value: cur().gain,
+        vertical: true, min: -24, max: 24, origin: 0, def: 0, kstep: 0.5, wheel: 0.4, wheelShift: 0.1, value: cur().gain,
         label: `Band ${i + 1}, gain`, quantize: (v) => snapDb(v, 0.15), text: fmtDbUnit,
         valid: () => store.state?.workingExpertBands?.[i]?.id === id,
         onInput(v, commit) {
@@ -1325,7 +1274,6 @@
       syncStrip(i);
     });
     $$(".sb", host).forEach((n, k) => n.classList.toggle("is-sel", k === store.activeBandIdx));
-    updateFades();
   }
 
   function syncStrip(i) {
@@ -1340,12 +1288,12 @@
     r.type.setAttribute("aria-label", `Filter type: ${m.label}`);
     if (r.type.dataset.t !== band.filterType) {
       r.type.dataset.t = band.filterType;
-      r.type.innerHTML = icon("f-" + band.filterType, "s");
+      r.type.innerHTML = icon("f-" + band.filterType);
     }
     r.g.setAttribute("aria-label", `Band ${i + 1}, gain in dB`);
     r.f.setAttribute("aria-label", `Band ${i + 1}, frequency in Hz`);
     r.q.setAttribute("aria-label", `Band ${i + 1}, ${bwUnit() === "q" ? "Q factor" : "bandwidth in octaves"}`);
-    r.qf.dataset.tip = bwUnit() === "q" ? "Q factor" : "Bandwidth, octaves";
+    r.q.title = bwUnit() === "q" ? "Q factor" : "Bandwidth, octaves";
     r.g.disabled = !m.usesGain;
     r.q.disabled = !m.usesBw;
     r.slider.disable(!m.usesGain);
@@ -1371,7 +1319,7 @@
   function removeBand(idx, focusKind) {
     const bands = store.state?.workingExpertBands;
     if (!bands) return;
-    if (bands.length <= 1) { showToast("Can't remove the last band", "warn"); return; }
+    if (bands.length <= 1) { showToast("Can't remove the last band"); return; }
     cancelDrags(); // a drag must never outlive the element it belongs to
     bands.splice(idx, 1);
     store.activeBandIdx = Math.min(store.activeBandIdx, bands.length - 1);
@@ -1387,7 +1335,7 @@
   function addBand() {
     const s = store.state;
     if (!s) return;
-    if (s.workingExpertBands.length >= MAX_BANDS) { showToast("Maximum of 24 bands reached", "warn"); return; }
+    if (s.workingExpertBands.length >= MAX_BANDS) { showToast("Maximum of 24 bands reached"); return; }
     s.workingExpertBands.push({
       id: `band-${Date.now()}`, frequency: 1000, gain: 0, bandwidthOct: 1.0, filterType: "peaking", bypass: false,
     });
@@ -1418,7 +1366,19 @@
     const cvSpec = $("#cvSpec");
     const cvStat = $("#cvStatic");
     const handlesEl = $("#handles");
-    const PAD = { l: 38, r: 12, t: 12, b: 22 };
+    const PAD = { l: 0, r: 0, t: 0, b: 0 }; // Expert has room for the scales, see size()
+    const expert = () => store.state?.activeMode === "expert";
+    // What is drawn: the filters of the mode, as src/dsp/mod.rs builds them
+    function curve(s) {
+      const f = (filterType, frequency, gain, bandwidthOct) => ({ filterType, frequency, gain, bandwidthOct });
+      if (s.activeMode === "expert") return { global: s.workingExpertGlobal || 0, bands: s.workingExpertBands || [] };
+      if (s.activeMode === "basic") {
+        const b = s.workingBasic || {};
+        return { global: 0, bands: [f("lowShelf", 80, b.bass || 0, 1), f("peaking", 1000, b.mid || 0, 1.414), f("highShelf", 10000, b.treble || 0, 1)] };
+      }
+      const a = s.workingAdvanced || {};
+      return { global: a.global || 0, bands: (a.bands || []).map((g, i) => f("peaking", ADV_FREQS[i], g, 1)) };
+    }
     let W = 0, H = 0, dpr = 1;
     let colors = null;
     let lastSig = "";
@@ -1441,15 +1401,17 @@
       const cs = getComputedStyle(document.documentElement);
       const v = (n) => cs.getPropertyValue(n).trim();
       colors = {
-        grid: v("--edge"), axis: v("--muted"), total: v("--ink"), after: v("--g-after"), before: v("--g-before"),
-        band: v("--g-band"), pick: v("--g-pick"),
+        grid: v("--edge"), axis: v("--muted"), total: v("--ink"), after: v("--hover"), before: v("--off"),
+        band: v("--bar"), pick: v("--chart"),
       };
     }
 
     function size() {
       const w = box.clientWidth, h = box.clientHeight;
       const d = window.devicePixelRatio || 1;
-      if (w === W && h === H && d === dpr) return false;
+      const l = expert() ? 28 : 0;
+      if (w === W && h === H && d === dpr && l === PAD.l) return false;
+      PAD.l = l; PAD.t = l ? 8 : 0; PAD.b = l ? 20 : 0;
       W = w; H = h; dpr = d;
       needStatic = true; // resizing a canvas clears it: the static layer must be redrawn too
       for (const c of [cvSpec, cvStat]) {
@@ -1527,14 +1489,15 @@
 
     function signature() {
       const s = store.state;
-      const bands = s?.workingExpertBands || [];
-      return `${W}x${H}x${dpr}|${document.documentElement.dataset.theme}|${store.activeBandIdx}|${store.sampleRate}|${s?.workingExpertGlobal}|${s?.masterPreampDb}|` +
+      if (!s) return "";
+      const { global, bands } = curve(s);
+      return `${s.activeMode}|${W}x${H}x${dpr}|${document.documentElement.dataset.theme}|${store.activeBandIdx}|${store.sampleRate}|${global}|${s.masterPreampDb}|` +
         bands.map((b) => `${b.filterType},${b.frequency},${b.gain},${b.bandwidthOct},${b.bypass ? 1 : 0}`).join(";");
     }
 
     function drawStatic() {
       const s = store.state;
-      if (!s || s.activeMode !== "expert") return;
+      if (!s) return;
       size();
       needStatic = false;
       if (W < 40 || H < 40) return;
@@ -1544,50 +1507,44 @@
       ctx.clearRect(0, 0, W, H);
       ctx.lineWidth = 0.75;
       ctx.font = "10px Geist, system-ui, sans-serif";
-      // grid: 0, 12, 24 dB each way
-      ctx.textAlign = "right";
-      for (const db of [24, 12, 0, -12, -24]) {
+      const scales = expert();
+      for (const db of scales ? [24, 12, 0, -12, -24] : [12, 0, -12]) {
         const y = Math.round(dbToY(db)) + 0.5;
         ctx.strokeStyle = colors.grid;
         ctx.beginPath(); ctx.moveTo(PAD.l, y); ctx.lineTo(W - PAD.r, y); ctx.stroke();
         ctx.fillStyle = colors.axis;
-        ctx.fillText(db > 0 ? `+${db}` : String(db), PAD.l - 8, y + 3.5);
+        if (scales) ctx.fillText(db > 0 ? `+${db}` : String(db).replace("-", "\u2212"), 0, y + 3.5);
       }
-      for (const f of [100, 1000, 10000]) {
-        const x = Math.round(freqToX(f)) + 0.5;
-        ctx.strokeStyle = colors.grid;
-        ctx.beginPath(); ctx.moveTo(x, PAD.t); ctx.lineTo(x, H - PAD.b); ctx.stroke();
-      }
-      for (const [f, l, a] of [[20, "20", "left"], [100, "100", "center"], [1000, "1k", "center"], [10000, "10k", "center"], [20000, "20k", "right"]]) {
-        ctx.textAlign = a;
-        ctx.fillStyle = colors.axis;
-        ctx.fillText(l, freqToX(f), H - 6);
+      if (scales) {
+        for (const [f, l, a] of [[20, "20", "left"], [100, "100", "center"], [1000, "1k", "center"], [10000, "10k", "center"], [20000, "20k", "right"]]) {
+          ctx.textAlign = a;
+          ctx.fillText(l, freqToX(f), H - 2);
+        }
+        ctx.textAlign = "left";
       }
       // band curves and total
       const fs = store.sampleRate || 48000;
       const t = trigTable(fs);
-      const bands = s.workingExpertBands || [];
-      const total = new Float64Array(t.n + 1).fill((s.workingExpertGlobal || 0) + (s.masterPreampDb || 0));
-      const y0 = dbToY(0);
+      const { global, bands } = curve(s);
+      const total = new Float64Array(t.n + 1).fill(global + (s.masterPreampDb || 0));
+      let picked = null;
       bands.forEach((band, idx) => {
         const k = coeffsFor(band, fs);
         if (!k) return;
-        ctx.save();
-        ctx.fillStyle = idx === store.activeBandIdx ? colors.pick : colors.band; // the one to look at is darker
-        ctx.beginPath();
-        ctx.moveTo(t.xs[0], y0);
+        const line = new Path2D();
         for (let i = 0; i <= t.n; i++) {
           const db = magDb(k, t, i);
           total[i] += db;
-          ctx.lineTo(t.xs[i], dbToY(db));
+          line.lineTo(t.xs[i], dbToY(db));
         }
-        ctx.lineTo(t.xs[t.n], y0);
-        ctx.closePath();
-        ctx.fill();
-        ctx.restore();
+        if (!scales) return; // Basic and Advanced show the sum only
+        if (idx === store.activeBandIdx) { picked = line; return; }
+        ctx.strokeStyle = colors.band;
+        ctx.stroke(line);
       });
+      ctx.lineWidth = 1;
+      if (picked) { ctx.strokeStyle = colors.pick; ctx.stroke(picked); }
       ctx.strokeStyle = colors.total;
-      ctx.lineWidth = 2;
       ctx.lineJoin = "round";
       ctx.beginPath();
       for (let i = 0; i <= t.n; i++) {
@@ -1599,7 +1556,7 @@
     }
 
     function drawIfChanged() {
-      if (store.state?.activeMode !== "expert") return;
+      if (!store.state) return;
       const sizeChanged = size();
       const sig = signature();
       if (sig === lastSig && !sizeChanged) return;
@@ -1633,10 +1590,10 @@
     }
     function drawSpectrum() {
       const s = store.state, tel = store.telemetry, sf = store.spectrumFreqs;
-      if (!s || s.activeMode !== "expert" || !s.spectrumEnabled || !tel || !Array.isArray(sf) || sf.length < 5 ||
+      if (!s || !s.spectrumEnabled || !tel || !Array.isArray(sf) || sf.length < 5 ||
         tel.postBins?.length !== sf.length) { clearSpectrum(); return; }
       size();
-      if (needStatic && store.state?.activeMode === "expert") { lastSig = ""; drawIfChanged(); }
+      if (needStatic) { lastSig = ""; drawIfChanged(); }
       if (W < 40 || H < 40) return;
       if (!colors) readColors();
       const key = `${W}|${sf.length}|${sf[0]}|${sf[sf.length - 1]}`;
@@ -1680,12 +1637,14 @@
 
     // handles (DOM: focusable, keyboard-operable)
     function syncHandles() {
+      handlesEl.hidden = !expert();
+      if (!expert()) return;
       const bands = store.state?.workingExpertBands || [];
       while (handles.length > bands.length) { const h = handles.pop(); h._cancel?.(); h.remove(); }
       bands.forEach((b, i) => {
         let n = handles[i];
         if (!n) {
-          n = el("div", "hd");
+          n = el("div", "hd e-key");
           n.tabIndex = 0;
           n.setAttribute("role", "slider");
           n.setAttribute("aria-orientation", "horizontal");
@@ -1828,6 +1787,10 @@
       get: (s) => s.spectrumDiff,
       toggle(s) { s.spectrumDiff = !s.spectrumDiff; postIpc("setSpectrumDiff", { enabled: s.spectrumDiff }); graph.clearSpectrum(); graph.requestSpectrum(); },
     },
+    autogain: {
+      get: (s) => s.autoGainCompensate,
+      toggle(s) { s.autoGainCompensate = !s.autoGainCompensate; postIpc("setAutoGain", { enabled: s.autoGainCompensate }); },
+    },
     autopick: {
       get: () => getDevicePolicy(getActiveDevice()).autoSelect,
       toggle() { policyPost({ autoSelect: !getDevicePolicy(getActiveDevice()).autoSelect }); },
@@ -1862,12 +1825,12 @@
   window.__enoiaOnLoginItem = (p) => {
     const asked = login.busy;
     login.status = p?.status || "unavailable"; login.external = !!p?.external; login.busy = false;
-    if (p?.error) showToast(`Couldn't change "Open at login": ${p.error}`, "warn");
-    else if (asked && login.status === "approval") showToast("Turn on Enoia EQ in Login Items in System Settings", "warn");
-    else if (asked && login.status === "on" && login.external) showToast("Turned on. The external drive must be connected at login", "warn");
+    if (p?.error) showToast(`Couldn't change "Open at login": ${p.error}`);
+    else if (asked && login.status === "approval") showToast("Turn on Enoia EQ in Login Items in System Settings");
+    else if (asked && login.status === "on" && login.external) showToast("Turned on. The external drive must be connected at login");
     optSync();
   };
-  const setHelp = (id, text) => { const l = $("#" + id); if (l) { l.dataset.tip = text; setText($(`#${id}-d`), text); } };
+  const setHelp = (id, text) => { const l = $("#" + id); if (l) { l.parentElement.title = text; setText($(`#${id}-d`), text); } };
   const LOGIN_HELP = {
     normal: "Starts when you log in, without showing a window.",
     external: "Starts when you log in. The app is on an external drive, so the drive must be connected first.",
@@ -1889,13 +1852,12 @@
     });
     $$("[data-optseg]").forEach((g) => $$("button", g).forEach((b) => {
       const on = b.dataset.v === OPTSEG[g.dataset.optseg].get(s);
-      b.setAttribute("aria-checked", String(on));
-      b.tabIndex = on ? 0 : -1;
+      b.setAttribute("aria-pressed", String(on));
     }));
     const spb = $("#spBtn"); // the same state as the switch on the Spatial page
     const spOn = spatialOn(s);
     spb.setAttribute("aria-pressed", String(spOn));
-    spb.dataset.tip = spOn ? `Spatial Audio: on, ${SPACES.find(([id]) => id === spatialSpace(s))[1]}` : "Spatial Audio: off";
+    spb.title = spOn ? `Spatial Audio: on, ${SPACES.find(([id]) => id === spatialSpace(s))[1]}` : "Spatial Audio: off";
     const sp = $("#spaceTxt");
     if (sp) setText(sp, SPACES.find(([id]) => id === spatialSpace(s))[1]);
     if (spApi && !spApi.dragging()) {
@@ -1924,7 +1886,7 @@
       });
       g.addEventListener("keydown", (e) => {
         const bs = $$("button", g);
-        let i = bs.findIndex((b) => b.getAttribute("aria-checked") === "true");
+        let i = bs.findIndex((b) => b.getAttribute("aria-pressed") === "true");
         if (e.key === "ArrowRight" || e.key === "ArrowDown") i = (i + 1) % bs.length;
         else if (e.key === "ArrowLeft" || e.key === "ArrowUp") i = (i + bs.length - 1) % bs.length;
         else return;
@@ -1941,65 +1903,50 @@
     optSync();
   });
 
-  let meterEls = {};
-  function collectMeters() {
-    meterEls = { in: $$('[data-meter="in"]'), out: $$('[data-meter="out"]'), gr: $$('[data-meter="gr"]') };
-  }
-  collectMeters();
+  const meters = { in: $('[data-meter="in"]'), out: $('[data-meter="out"]'), gr: $('[data-meter="gr"]') };
 
   function optionsPanel() {
-    const m = el("div", "menu opts");
+    const m = el("div", "sheet opts grow");
     m.setAttribute("role", "dialog");
-    m.setAttribute("aria-label", "Options");
-    const lab = (id, text, help) => `<span class="lbl" id="${id}"${help ? ` data-tip="${help}"` : ""}>${text}</span>${help ? `<span class="vh" id="${id}-d">${help}</span>` : ""}`;
-    const sw = (k, id, desc) => `<button type="button" class="switch" role="switch" aria-checked="false" aria-labelledby="${id}"${desc ? ` aria-describedby="${desc}"` : ""} data-opt="${k}"><span class="thumb"></span></button>`;
-    const seg = (key, aria, items) => `<div class="seg sm" role="radiogroup" ${aria} data-optseg="${key}">` +
-      items.map(([v, t]) => `<button type="button" role="radio" aria-checked="false" data-v="${v}"><span class="lbl">${t}</span></button>`).join("") + `</div>`;
+    m.setAttribute("aria-label", "Settings");
+    // one .s-set for each choice: its name and one control at the right
+    const set = (id, text, help, control) => `<div class="s-set"><div${help ? ` title="${help}"` : ""}><span id="${id}">${text}</span>${help ? `<span class="vh" id="${id}-d">${help}</span>` : ""}</div>${control}</div>`;
+    const sw = (k, id, desc) => `<button type="button" class="e-switch" role="switch" aria-checked="false" aria-labelledby="${id}"${desc ? ` aria-describedby="${id}-d"` : ""} data-opt="${k}"></button>`;
+    const seg = (key, aria, items) => `<span class="e-seg" role="group" ${aria} data-optseg="${key}">` +
+      items.map(([v, t]) => `<button type="button" aria-pressed="false" data-v="${v}">${t}</button>`).join("") + `</span>`;
+    const list = (id, by, txt) => `<button type="button" class="e-button" id="${id}" aria-haspopup="menu" aria-expanded="false" aria-labelledby="${by} ${txt}" aria-describedby="${by}-d"><span class="txt" id="${txt}"></span>${icon("i-chev", "mark")}</button>`;
     const LEVELS = [["off", "Off"], ["low", "Low"], ["high", "High"]];
     m.innerHTML =
-      `<div class="g pages">` + seg("page", 'aria-label="Options pages"', [["audio", "Audio"], ["spatial", "Effects"], ["app", "App"]]) + `</div>` +
+      `<div class="pages">${seg("page", 'aria-label="Settings pages"', [["audio", "Audio"], ["spatial", "Effects"], ["app", "App"]])}</div>` +
       `<div data-page="audio">` +
-      `<div class="g">` +
-      `<div class="orow">${lab("o-auto", "Auto-select when connected", "Lets macOS use this device as the output when it connects.")}${sw("autopick", "o-auto", "o-auto-d")}</div>` +
-      `<div class="orow">${lab("o-link", "Preset for this device", "Applies this preset whenever this device is connected.")}<button type="button" class="menu-btn" id="linkBtn" aria-haspopup="menu" aria-expanded="false" aria-labelledby="o-link linkTxt" aria-describedby="o-link-d"><span class="txt" id="linkTxt"></span>${icon("i-chev", "s chev")}</button></div>` +
-      `</div><div class="g">` +
-      `<div class="orow">${lab("o-lim", "Peak limiter", "Keeps audio peaks below 0 dBFS.")}${sw("limiter", "o-lim", "o-lim-d")}</div>` +
-      `<div class="orow"><span class="lbl" id="o-spec">Spectrum</span>${sw("spectrum", "o-spec")}</div>` +
-      `<div class="orow"><span class="lbl" id="o-cmp">Compare before / after</span>${sw("compare", "o-cmp")}</div>` +
-      `<div class="orow"><span class="lbl" id="o-bw">Bandwidth</span>${seg("bw", 'aria-labelledby="o-bw"', [["octaves", "Oct"], ["q", "Q"]])}</div>` +
-      `</div><div class="g">` +
-      `<button type="button" class="mi cmd act" id="reconnect">${icon("i-refresh", "s")}<span class="t">Reconnect</span></button>` +
-      `</div><div class="g meters-g">` +
-      `<div class="orow"><span class="lbl">Input peak</span><output class="num" data-meter="in">-∞ dB</output></div>` +
-      `<div class="orow"><span class="lbl">Output peak</span><output class="num" data-meter="out">-∞ dB</output></div>` +
-      `<div class="orow"><span class="lbl">Reduction</span><output class="num" data-meter="gr">0.0 dB</output></div>` +
+      set("o-auto", "Auto-select when connected", "Lets macOS use this device as the output when it connects.", sw("autopick", "o-auto", 1)) +
+      set("o-link", "Preset for this device", "Applies this preset whenever this device is connected.", list("linkBtn", "o-link", "linkTxt")) +
+      set("o-lim", "Limiter", "Keeps peaks below 0 dB.", sw("limiter", "o-lim", 1)) +
+      set("o-spec", "Spectrum", "", sw("spectrum", "o-spec")) +
+      set("o-cmp", "Before and after", "Shows the spectrum before the EQ too.", sw("compare", "o-cmp", 1)) +
+      set("o-bw", "Bandwidth in Expert", "", seg("bw", 'aria-labelledby="o-bw"', [["octaves", "Oct"], ["q", "Q"]])) +
+      set("o-rec", "Connection", "", `<button type="button" class="e-button" id="reconnect">Reconnect</button>`) +
       `</div>` +
+      `<div data-page="spatial" hidden>` +
+      set("o-sp", "Spatial Audio", "Places the music in a room in front of you. Best with headphones; on speakers it only adds the room.", sw("spatial", "o-sp", 1)) +
+      set("o-space", "Space", "Surround adds virtual speakers beside, behind and above you. They need headphones; on speakers you only hear the room.", list("spaceBtn", "o-space", "spaceTxt")) +
+      set("o-amt", "Amount", "How much of the room you hear. Double-click for the default.", `<span id="spAmt"></span><output class="n" id="spAmtVal" for="spAmt"></output>`) +
+      set("o-voice", "Clear voice", "Brings speech in films and podcasts forward. Works on speakers and headphones, also with Spatial Audio off.", seg("voice", 'aria-labelledby="o-voice" aria-describedby="o-voice-d"', LEVELS)) +
+      set("o-night", "Night mode", "Raises quiet passages and lowers loud ones, for films at a low volume.", seg("night", 'aria-labelledby="o-night" aria-describedby="o-night-d"', LEVELS)) +
+      `<p class="soft">Effects are remembered for each output device.</p>` +
       `</div>` +
-      `<div data-page="spatial" hidden><div class="g">` +
-      `<div class="orow">${lab("o-sp", "Spatial Audio", "Places the music in a room in front of you. Best with headphones; on speakers it only adds the room.")}${sw("spatial", "o-sp", "o-sp-d")}</div>` +
-      `<div class="orow">${lab("o-space", "Space", "Surround adds virtual speakers beside, behind and above you. They need headphones; on speakers you only hear the room.")}<button type="button" class="menu-btn" id="spaceBtn" aria-haspopup="menu" aria-expanded="false" aria-labelledby="o-space spaceTxt"><span class="txt" id="spaceTxt"></span>${icon("i-chev", "s chev")}</button></div>` +
-      `<div class="orow">${lab("o-amt", "Amount", "How much of the room you hear. Double-click for the default.")}<div id="spAmt"></div><output class="num" id="spAmtVal" for="spAmt"></output></div>` +
-      `</div><div class="g">` +
-      `<div class="orow">${lab("o-voice", "Clear voice", "Brings speech in films and podcasts forward. Works on speakers and headphones, also with Spatial Audio off.")}${seg("voice", 'aria-labelledby="o-voice" aria-describedby="o-voice-d"', LEVELS)}</div>` +
-      `<div class="orow">${lab("o-night", "Night mode", "Raises quiet passages and lowers loud ones, for films at a low volume.")}${seg("night", 'aria-labelledby="o-night" aria-describedby="o-night-d"', LEVELS)}</div>` +
-      `</div><div class="g"><p class="note">Effects are remembered for each output device.</p>` +
-      `</div></div>` +
       `<div data-page="app" hidden>` +
-      `<div class="g">` +
-      `<div class="orow">${lab("o-theme", "Appearance", "Auto follows the light or dark setting of macOS.")}${seg("theme", 'aria-labelledby="o-theme" aria-describedby="o-theme-d"', [["auto", "Auto"], ["light", "Light"], ["dark", "Dark"]])}</div>` +
-      `</div><div class="g">` +
-      `<div class="orow">${lab("o-pop", "Drop-down window", "Opens right below the menu bar icon. Click outside it or press Esc to close.")}${sw("popover", "o-pop", "o-pop-d")}</div>` +
-      `<div class="orow">${lab("o-top", "Always on top", "Keeps the window above other windows.")}${sw("ontop", "o-top", "o-top-d")}</div>` +
-      `<div class="orow">${lab("o-wide", "Wide window", "Makes the window 800 wide instead of 416.")}${sw("wide", "o-wide", "o-wide-d")}</div>` +
-      `</div><div class="g">` +
-      `<div class="orow">${lab("o-login", "Open at login", LOGIN_HELP.normal)}${sw("login", "o-login", "o-login-d")}</div>` +
-      `</div>` +
+      set("o-theme", "Theme", "Auto follows the light or dark setting of macOS.", seg("theme", 'aria-labelledby="o-theme" aria-describedby="o-theme-d"', [["auto", "Auto"], ["light", "Light"], ["dark", "Dark"]])) +
+      set("o-pop", "Drop-down window", "Opens right below the menu bar icon. Click outside it or press Esc to close.", sw("popover", "o-pop", 1)) +
+      set("o-top", "Always on top", "Keeps the window above other windows.", sw("ontop", "o-top", 1)) +
+      set("o-wide", "Wide window", "Makes the window 800 wide instead of 416.", sw("wide", "o-wide", 1)) +
+      set("o-login", "Open at login", LOGIN_HELP.normal, sw("login", "o-login", 1)) +
       `</div>`;
     return m;
   }
-  const OPT_PLACE = { width: 300, alignEnd: true };
+  const OPT_PLACE = { width: 336, alignEnd: true };
   function showOptPage(v) {
-    const m = $(".menu.opts");
+    const m = $(".opts");
     if (!m) return;
     const nested = menus[menus.length - 1]?.m !== m;
     while (menus.length && menus[menus.length - 1].m !== m) closeTop(false); // a list opened from the old page
@@ -2015,10 +1962,10 @@
     if (trg.getAttribute("aria-expanded") === "true") { closeMenus(true); return; }
     optPage = "audio";
     const m = optionsPanel();
-    openMenuEl(trg, m, { ...OPT_PLACE, onClose() { spApi = null; collectMeters(); } });
+    openMenuEl(trg, m, { ...OPT_PLACE, onClose() { spApi = null; } });
     optBind(m);
     spApi = initSlider($("#spAmt", m), {
-      min: 0, max: 100, origin: 0, notch: 50, def: 50, kstep: 5, fromStart: true, out: true,
+      min: 0, max: 100, origin: 0, def: 50, kstep: 5, out: true,
       label: "Amount", quantize: Math.round, text: (v) => String(Math.round(v)),
       // a push during the drag only writes the local value back; the sender sends it at most once per frame
       reapply(v) { if (store.state) { store.state.spatialAmount = v; spatialSender.schedule(); } },
@@ -2030,8 +1977,6 @@
       },
     });
     optSync();
-    collectMeters();
-    renderMeters();
     $("#reconnect", m).addEventListener("click", () => { closeMenus(true); postIpc("reconnect"); });
     const spBtn = $("#spaceBtn", m);
     menuTrigger(spBtn, () => {
@@ -2058,7 +2003,7 @@
     m.addEventListener("keydown", (e) => {
       if (e.key === "Escape" && menus[menus.length - 1]?.m === m) { e.preventDefault(); e.stopPropagation(); closeTop(true); }
     });
-    $(".switch", m).focus();
+    $("[data-optseg=page] button", m).focus();
   }
   $("#optBtn").addEventListener("click", openOptions);
   $("#optBtn").addEventListener("keydown", (e) => {
@@ -2068,7 +2013,7 @@
   // The layout follows the window width through CSS (720 px); the switch only mirrors it.
   const wideMq = matchMedia("(min-width: 720px)");
   store.twoCols = wideMq.matches;
-  wideMq.addEventListener("change", () => { store.twoCols = wideMq.matches; optSync(); });
+  wideMq.addEventListener("change", () => { store.twoCols = wideMq.matches; optSync(); advRefs.forEach((r) => r.field.sync()); });
 
   // =========================================================================
   // RENDER
@@ -2080,8 +2025,7 @@
     renderPower();
     renderMode();
     const mode = s.activeMode || "advanced";
-    // total gain + auto
-    $("#auto").setAttribute("aria-checked", String(!!s.autoGainCompensate));
+    // total gain; Auto gain is set by optSync
     const globVal = mode === "expert" ? s.workingExpertGlobal ?? 0 : s.workingAdvanced?.global ?? 0;
     globalApi.setValue(globVal);
     if (!$("#gain").classList.contains("is-drag")) setText($("#gainVal"), fmtDbUnit(globVal));
@@ -2089,8 +2033,12 @@
     if (s.workingAdvanced?.bands) advRefs.forEach((r, i) => { r.api.setValue(s.workingAdvanced.bands[i] ?? 0); r.field.sync(); });
     if (mode === "expert") {
       ensureStrips(false);
-      graph.refresh();
     }
+    if (!s.enabled) { // nothing is measured while the EQ is off
+      store.telemetry = { inputPeakDb: -96, outputPeakDb: -96, limiterReductionDb: 0 };
+      renderMeters();
+    }
+    graph.refresh();
     renderPresetRow();
     renderOutput();
     renderBalance();
@@ -2098,13 +2046,21 @@
     optSync();
   }
 
+  let held = null, heldAt = 0; // the highest values since the last paint, painted four times a second
   function renderMeters() {
     const tel = store.telemetry;
     if (!tel) return;
-    const fmt = (v) => (v > -85 ? `${v.toFixed(1)} dB` : "-∞ dB");
-    meterEls.in.forEach((n) => setText(n, fmt(tel.inputPeakDb)));
-    meterEls.out.forEach((n) => setText(n, fmt(tel.outputPeakDb)));
-    meterEls.gr.forEach((n) => setText(n, `${Math.abs(tel.limiterReductionDb || 0).toFixed(1)} dB`));
+    const now = { in: tel.inputPeakDb, out: tel.outputPeakDb, gr: Math.abs(tel.limiterReductionDb || 0) };
+    if (!held) held = now; else for (const k in held) held[k] = Math.max(held[k], now[k]);
+    const silent = now.in <= -85 && now.out <= -85; // the last message before a pause: show it at once
+    if (!silent && performance.now() - heldAt < 250) return;
+    if (silent) held = now;
+    const fmt = (v) => (v > -85 ? v.toFixed(1) : "\u2212∞").replace("-", "\u2212");
+    setText(meters.out, fmt(held.out));
+    setText(meters.in, fmt(held.in) + " dB");
+    setText(meters.gr, fmt(-held.gr).replace("\u22120.0", "0.0") + " dB");
+    held = null;
+    heldAt = performance.now();
   }
 
   // =========================================================================
@@ -2156,12 +2112,12 @@
     store.telemetry = tel;
     if (!tel) return;
     renderMeters();
-    if (store.state?.activeMode === "expert") graph.requestSpectrum();
+    graph.requestSpectrum();
   };
 
   window.__enoiaOnToast = (payload) => {
     if (!payload?.message) return;
-    showToast(payload.message, payload.kind || "info");
+    showToast(payload.message);
   };
 
   // Boot handshake
