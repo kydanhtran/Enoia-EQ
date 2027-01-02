@@ -1245,10 +1245,10 @@ static BOOL launched_as_login_item(void) {
            [ev paramDescriptorForKeyword:keyAEPropData].enumCodeValue == keyAELaunchedAsLogInItem;
 }
 
-// Same values as --cv-bg in styles.css. theme: 0 light, 1 dark, 2 auto.
+// Same values as --ground in styles.css. theme: 0 light, 1 dark, 2 auto.
 static NSColor *page_background(int32_t theme) {
-    NSColor *light = [NSColor colorWithSRGBRed:0xf2 / 255.0 green:0xf2 / 255.0 blue:0xf2 / 255.0 alpha:1];
-    NSColor *dark = [NSColor colorWithSRGBRed:0x0b / 255.0 green:0x0b / 255.0 blue:0x0c / 255.0 alpha:1];
+    NSColor *light = [NSColor colorWithSRGBRed:0xff / 255.0 green:0xff / 255.0 blue:0xff / 255.0 alpha:1];
+    NSColor *dark = [NSColor colorWithSRGBRed:0x0a / 255.0 green:0x0a / 255.0 blue:0x0a / 255.0 alpha:1];
     if (theme != 2) return theme == 1 ? dark : light;
     return [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *a) {
         NSAppearanceName n = [a bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];

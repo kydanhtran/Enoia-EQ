@@ -46,4 +46,4 @@ Icon: `assets/icon/AppIcon.iconset` holds the ten PNG files, and `build_app.sh` 
 ## Licence
 Enoia EQ is free software under the GNU General Public License, version 3 (file `LICENSE`). Third-party code, fonts and icons, with their licences and the changes made, are listed in `THIRD-PARTY.txt`; the texts of the LGPL-2.1 and Apache-2.0 licences are in `LICENSES/`.
 The Enoia name and logo (including the app icon) are not covered by the GPL. The GPL gives no right to use them for a modified version or another product.
-The app bundle, and so the disk image, carries `LICENSE`, `THIRD-PARTY.txt`, the LGPL-2.1 and Apache-2.0 texts and the two font licences in `Contents/Resources/Licenses`. Unmodified copies of the official release may be shared with the Enoia name and logo in place.
+The app bundle, and so the disk image, carries `LICENSE`, `THIRD-PARTY.txt`, the LGPL-2.1 and Apache-2.0 texts and the font licence in `Contents/Resources/Licenses`. Unmodified copies of the official release may be shared with the Enoia name and logo in place.

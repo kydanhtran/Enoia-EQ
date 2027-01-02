@@ -24,8 +24,7 @@ use std::time::{Duration, Instant};
 static INDEX_HTML: &[u8] = include_bytes!("../assets/index.html");
 static STYLES_CSS: &[u8] = include_bytes!("../assets/styles.css");
 static APP_JS: &[u8] = include_bytes!("../assets/app.js");
-static GOOGLE_SANS_WOFF: &[u8] = include_bytes!("../assets/fonts/GoogleSans-LatinVi.woff");
-static JETBRAINS_MONO_WOFF2: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-LatinVi.woff2");
+static GEIST_WOFF2: &[u8] = include_bytes!("../assets/fonts/Geist.woff2");
 
 extern "C" {
     fn enoia_ui_run(app_title_utf8: *const c_char);
@@ -1060,8 +1059,7 @@ pub extern "C" fn enoia_rust_get_asset(
         }
         "styles.css" => (STYLES_CSS, b"text/css; charset=utf-8\0"),
         "app.js" => (APP_JS, b"application/javascript; charset=utf-8\0"),
-        "fonts/GoogleSans-LatinVi.woff" => (GOOGLE_SANS_WOFF, b"font/woff\0"),
-        "fonts/JetBrainsMono-LatinVi.woff2" => (JETBRAINS_MONO_WOFF2, b"font/woff2\0"),
+        "fonts/Geist.woff2" => (GEIST_WOFF2, b"font/woff2\0"),
         _ => return false,
     };
     unsafe {

@@ -12,7 +12,7 @@
   // CONSTANTS & METADATA (as before)
   // =========================================================================
   const ADV_FREQS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
-  const ADV_LABELS = ["32", "64", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"];
+  const ADV_LABELS = ["32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
   const MAX_BANDS = 24;
   const BASIC_KEYS = ["bass", "mid", "treble"];
   const BASIC_NAMES = { bass: "Low", mid: "Mid", treble: "High" };
@@ -137,7 +137,7 @@
   function fmtHz(f) {
     if (f < 1000) return String(Math.round(f));
     const k = f / 1000;
-    return `${Number((k >= 10 ? k.toFixed(1) : k.toFixed(2)))}K`;
+    return `${Number((k >= 10 ? k.toFixed(1) : k.toFixed(2)))}k`;
   }
   function parseFreqInput(str) {
     const clean = normNum(str).toLowerCase().replace("hz", "");
@@ -210,7 +210,7 @@
     }
     function fromPointer(e) {
       const r = node.getBoundingClientRect();
-      const t = o.vertical ? 1 - (e.clientY - r.top - 7) / (r.height - 14) : (e.clientX - r.left - 7) / (r.width - 14);
+      const t = o.vertical ? 1 - (e.clientY - r.top - 6) / (r.height - 12) : (e.clientX - r.left - 6) / (r.width - 12);
       user(min + clamp(t, 0, 1) * rng, false, true);
     }
     const disabled = () => node.getAttribute("aria-disabled") === "true";
@@ -338,8 +338,11 @@
     let top = r.bottom + 4;
     if (top + mh > innerHeight - 8) top = r.top - mh - 4 > 8 ? r.top - mh - 4 : Math.max(8, innerHeight - mh - 8);
     const left = o.alignEnd ? r.right - mw : r.left;
-    m.style.left = clamp(left, 8, Math.max(8, innerWidth - mw - 8)) + "px";
-    m.style.top = Math.max(8, top) + "px";
+    const x = clamp(left, 8, Math.max(8, innerWidth - mw - 8)), y = Math.max(8, top);
+    m.style.left = x + "px";
+    m.style.top = y + "px";
+    // grows out of the middle of the pressed button
+    m.style.transformOrigin = `${r.left + r.width / 2 - x}px ${r.top + r.height / 2 - y}px`;
     m.style.maxHeight = innerHeight - Math.max(8, top) - 8 + "px";
   }
   function openMenuEl(trigger, m, o) {
@@ -851,8 +854,10 @@
     const items = [
       { id: "update", t: "Update preset", icon: "i-refresh", cmd: true, disabled: !(canEdit && store.edited), meta: sel && sel.isFactory ? "Factory preset" : "" },
       { id: "rename", t: "Rename", icon: "i-edit", cmd: true, disabled: !canEdit, meta: sel && sel.isFactory ? "Factory preset" : "" },
-      { id: "delete", t: "Delete", icon: "i-trash", cmd: true, danger: true, disabled: !canEdit, meta: sel && sel.isFactory ? "Factory preset" : "" },
       { id: "zero", t: "Reset to 0 dB", icon: "i-reset", cmd: true },
+    ];
+    const del = [
+      { id: "delete", t: "Delete", icon: "i-trash", cmd: true, danger: true, disabled: !canEdit, meta: sel && sel.isFactory ? "Factory preset" : "" },
     ];
     const steps = [
       { id: "undo", t: "Undo", cmd: true, disabled: !can.undo, meta: "⌘Z" },
@@ -863,7 +868,7 @@
       { id: "export", t: "Export this preset…", cmd: true, disabled: !sel },
       { id: "exportAll", t: "Export all of yours…", cmd: true, disabled: !store.state.presets.some((p) => !p.isFactory) },
     ];
-    menuList($("#presetMore"), [{ items: steps }, { items }, { items: io }], (it) => {
+    menuList($("#presetMore"), [{ items: steps }, { items }, { items: io }, { items: del }], (it) => {
       if (it.id === "update") { store.edited = false; postIpc("updateSelectedPreset"); renderPresetRow(); }
       else if (it.id === "rename") { if (sel) openNameDialog("rename", sel.name, $("#presetMore")); }
       else if (it.id === "delete") { if (sel) postIpc("deletePreset", { id: sel.id }); }
@@ -1207,7 +1212,6 @@
     markEdited();
     if (commit) { expertSender.now(); graph.refresh(); } else { expertSender.schedule(); graph.requestStatic(); }
   }
-  const bandColor = (i) => `var(--sec-${(i % 8) + 1})`;
   const bwUnit = () => store.state?.bandwidthUnit || "octaves";
   const qShown = (b) => (bwUnit() === "q" ? qFromBw(b.bandwidthOct) : b.bandwidthOct).toFixed(2);
   let strips = [];
@@ -1252,7 +1256,6 @@
       const cur = () => store.state.workingExpertBands[i];
       const sb = el("div", "sb");
       sb.setAttribute("role", "group");
-      sb.style.setProperty("--c", bandColor(i));
       sb.innerHTML =
         `<div class="sb-top"><button type="button" class="num-btn" aria-pressed="true"><span></span></button>` +
         `<button type="button" class="type" aria-haspopup="menu" aria-expanded="false"></button></div>` +
@@ -1438,8 +1441,8 @@
       const cs = getComputedStyle(document.documentElement);
       const v = (n) => cs.getPropertyValue(n).trim();
       colors = {
-        grid: v("--g-grid"), axis: v("--text-3"), total: v("--g-total"), after: v("--g-after"), before: v("--g-before"),
-        bands: Array.from({ length: 8 }, (_, i) => v(`--sec-${i + 1}`)),
+        grid: v("--edge"), axis: v("--muted"), total: v("--ink"), after: v("--g-after"), before: v("--g-before"),
+        band: v("--g-band"), pick: v("--g-pick"),
       };
     }
 
@@ -1539,8 +1542,8 @@
       const ctx = cvStat.getContext("2d");
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, W, H);
-      ctx.lineWidth = 1;
-      ctx.font = '10px "JetBrains Mono", ui-monospace, monospace';
+      ctx.lineWidth = 0.75;
+      ctx.font = "10px Geist, system-ui, sans-serif";
       // grid: 0, 12, 24 dB each way
       ctx.textAlign = "right";
       for (const db of [24, 12, 0, -12, -24]) {
@@ -1555,7 +1558,7 @@
         ctx.strokeStyle = colors.grid;
         ctx.beginPath(); ctx.moveTo(x, PAD.t); ctx.lineTo(x, H - PAD.b); ctx.stroke();
       }
-      for (const [f, l, a] of [[20, "20", "left"], [100, "100", "center"], [1000, "1K", "center"], [10000, "10K", "center"], [20000, "20K", "right"]]) {
+      for (const [f, l, a] of [[20, "20", "left"], [100, "100", "center"], [1000, "1k", "center"], [10000, "10k", "center"], [20000, "20k", "right"]]) {
         ctx.textAlign = a;
         ctx.fillStyle = colors.axis;
         ctx.fillText(l, freqToX(f), H - 6);
@@ -1570,8 +1573,7 @@
         const k = coeffsFor(band, fs);
         if (!k) return;
         ctx.save();
-        ctx.fillStyle = colors.bands[idx % 8];
-        ctx.globalAlpha = idx === store.activeBandIdx ? 0.3 : 0.18;
+        ctx.fillStyle = idx === store.activeBandIdx ? colors.pick : colors.band; // the one to look at is darker
         ctx.beginPath();
         ctx.moveTo(t.xs[0], y0);
         for (let i = 0; i <= t.n; i++) {
@@ -1585,7 +1587,7 @@
         ctx.restore();
       });
       ctx.strokeStyle = colors.total;
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 2;
       ctx.lineJoin = "round";
       ctx.beginPath();
       for (let i = 0; i <= t.n; i++) {
@@ -1693,7 +1695,6 @@
         }
         n._i = i;
         if (n.textContent !== String(i + 1)) n.textContent = String(i + 1);
-        n.style.setProperty("--c", bandColor(i));
         n.classList.toggle("is-off", !!b.bypass);
         n.classList.toggle("is-sel", i === store.activeBandIdx);
         const m = filterMeta(b.filterType);
