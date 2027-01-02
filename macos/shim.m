@@ -1285,6 +1285,7 @@ static NSColor *page_background(int32_t theme) {
 @property (nonatomic, strong) id clickMonitor;
 @property (nonatomic, assign) BOOL showWhenLoaded;
 @property (nonatomic, assign) BOOL popoverAfterFullScreen;
+@property (nonatomic, assign) BOOL leaveDockAfterFullScreen;
 @property (nonatomic, assign) NSTimeInterval pageEndsSince; // see webViewWebContentProcessDidTerminate
 @property (nonatomic, assign) int pageEnds;
 @property (nonatomic, strong) WKWebView *webView;
@@ -1383,6 +1384,29 @@ static EnoiaAppDelegate *gAppDelegate = nil;
     return NO;
 }
 
+// "Quit" in the Dock only takes the app out of the Dock: the sound and the menu bar icon stay. Every other way to quit
+// (this app's menus, logging out, shutting down, other programs) ends the app.
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    NSAppleEventDescriptor *ev = [[NSAppleEventManager sharedAppleEventManager] currentAppleEvent];
+    pid_t from = [ev attributeDescriptorForKeyword:keySenderPIDAttr].int32Value;
+    NSString *who = from > 0 ? [NSRunningApplication runningApplicationWithProcessIdentifier:from].bundleIdentifier : nil;
+    if (ev.eventID != kAEQuitApplication || ![who isEqualToString:@"com.apple.dock"]) return NSTerminateNow;
+    if (self.mainWindow.styleMask & NSWindowStyleMaskFullScreen) { // leave full screen first
+        self.leaveDockAfterFullScreen = YES;
+        [self.mainWindow toggleFullScreen:nil];
+    } else {
+        [self leaveDock];
+    }
+    (void)sender;
+    return NSTerminateCancel;
+}
+
+// The Dock icon comes back with the main window, see showMainWindow.
+- (void)leaveDock {
+    [self hideHost];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+}
+
 - (void)applicationWillTerminate:(NSNotification *)notification {
     (void)notification;
     enoia_rust_on_app_will_terminate();
@@ -1457,6 +1481,10 @@ static EnoiaAppDelegate *gAppDelegate = nil;
     if (notification.object == self.mainWindow && self.popoverAfterFullScreen) {
         self.popoverAfterFullScreen = NO;
         [self switchToPopover:YES];
+    }
+    if (notification.object == self.mainWindow && self.leaveDockAfterFullScreen) {
+        self.leaveDockAfterFullScreen = NO;
+        [self leaveDock];
     }
 }
 
@@ -1563,6 +1591,9 @@ static EnoiaAppDelegate *gAppDelegate = nil;
 - (void)showMainWindow {
     if (!self.window) return;
     if (self.popoverMode) { [self showPopover]; return; }
+    if (NSApp.activationPolicy != NSApplicationActivationPolicyRegular) {
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular]; // after "Quit" in the Dock
+    }
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
     enoia_rust_on_window_visibility(true);

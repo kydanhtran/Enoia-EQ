@@ -39,6 +39,9 @@ Enoia EQ uses the CoreAudio Process Tap API (`CATapDescription`) with a private 
 - A connection supervisor groups device and sample rate changes (for example when Bluetooth connects), watches for a stalled audio stream and reconnects with increasing delays.
 - Virtual output devices (other equalisers' drivers, for example) are not listed and are never chosen as the output.
 
+## Closing the app
+Closing the window, or choosing Quit in the Dock, leaves the equalizer running with its icon in the menu bar. To end it, choose Quit Enoia EQ in the menu of that icon (right-click it) or press ⌘Q.
+
 ## Permission
 Enoia EQ needs the System Audio Recording permission. macOS asks the first time you open the app. You can change it later in System Settings > Privacy & Security > System Audio Recording. Without it there is no sound to process, and the app shows a banner with a button to open Settings.
 
